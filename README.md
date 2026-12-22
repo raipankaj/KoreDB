@@ -8,6 +8,13 @@
   <i>Documents + Vectors + Graphs — One Engine. Zero Dependencies.</i>
 </p>
 
+<p align="center">
+  <a href="https://central.sonatype.com/artifact/io.github.raipankaj/koredb"><img src="https://img.shields.io/maven-central/v/io.github.raipankaj/koredb?label=Maven%20Central&color=blue" alt="Maven Central"></a>
+  <img src="https://img.shields.io/badge/Android-API%2026%2B-3DDC84?logo=android&logoColor=white" alt="Android API 26+">
+  <img src="https://img.shields.io/badge/Kotlin-100%25%20Pure%20Kotlin-7F52FF?logo=kotlin&logoColor=white" alt="Pure Kotlin">
+  <img src="https://img.shields.io/badge/License-Apache%202.0-lightgrey.svg" alt="Apache 2.0 License">
+</p>
+
 KoreDB is a pure Kotlin, embedded database engine built from the ground up using a **Log-Structured Merge-tree (LSM)** architecture. Unlike SQLite (designed for spinning disks in 2000), KoreDB is optimized for modern flash storage, high-concurrency Coroutines, on-device AI, and complex relationship mapping.
 
 **KoreDB is the only embedded database that unifies all three data paradigms in a single library:**
@@ -17,6 +24,17 @@ KoreDB is a pure Kotlin, embedded database engine built from the ground up using
 | 📦 **Document Store** | Typed collections, secondary indexes, query DSL, aggregation | Room, Realm |
 | 🤖 **Vector Database** | HNSW ANN search, hybrid filtering, scalar quantization | ChromaDB, Qdrant |
 | 🕸️ **Graph Database** | Property graphs, A* pathfinding, community detection, DOT export | Neo4j |
+
+---
+
+## 🆕 What's New in v0.3.0
+
+* **🔒 Full MVCC Snapshot Isolation Parity:** Point lookups (`getById`) and range/prefix/query scans (`getByIdRange`, `getByIdPrefix`, `getAll`, `count`, `query`) all read from a consistent point-in-time snapshot, with bounded undo history GC, `AutoCloseable` rollback safety, `transactionWithRetry`, and automatic post-commit sync to reactive `Flow`s, BM25 `FtsIndex`, and `CdcManager`.
+* **📊 Streaming Reporting & Cross-Collection Joins:** Single-pass `groupBy` / `having`, `countDistinct`, `median`, `percentile`, `stdDev`, bounded Top-K sorting, `topNPerGroupBy`, time-series `bucketByTime` (`runningSum`, `movingAverage`, `delta`), and adaptive `db.join(...)` (`onRightId`, `onRightIndex`, hash join `on`).
+* **🔍 Built-in Loopback Debug Inspector (`KoreInspectorServer`):** Zero-dependency HTTP/JSON server + embedded offline web UI (`adb forward tcp:8787 tcp:8787`) for browsing collections, documents, metrics, queries, and vector search — automatically stripped by R8 in release builds when guarded by `BuildConfig.DEBUG`.
+* **🛡️ Android Storage & Memory Hardening:** Configurable `DurabilityPolicy` (`SyncAlways`, `PeriodicSync`, `OsBuffered`), reflection-free `SSTableIoMode.FILE_CHANNEL` (`pread`) fallback, byte-bounded `DocumentCache` (`maxDocumentCacheMb`) + lazy LRU `FtsIndex` integrated with `ComponentCallbacks2.onTrimMemory`, and multi-index intersection in `KoreQuery`.
+* **💾 Disk-Backed Mutable Vector Store (`DiskVectorStore`):** Keep raw FP32 HNSW vectors off-heap on disk with a byte-bounded LRU cache and prefix-only reads, plus Layer-0 `Mmax0 = 2*M` RNG heuristic pruning.
+* **📦 1.0 On-Disk Format Guarantee & Torture Suite:** Frozen `golden_v1` binary compatibility fixtures, power-loss/F2FS & multi-version upgrade torture tests (1,013 unit tests passing), and a rewritten modular Compose Showcase App in [`app/src/main/java/com/pankaj/koredb/sample/`](app/src/main/java/com/pankaj/koredb/sample/).
 
 ---
 
@@ -48,12 +66,15 @@ Explore the comprehensive documentation portal in the [`docs/`](docs/index.md) f
 *   **🔍 Okapi BM25 Full-Text Search:** Sub-millisecond keyword inverted indexing with Robertson-Spärck Jones IDF, term frequency saturation, and document length normalization.
 *   **🔍 Query DSL:** Range queries, multi-predicate filtering, sorting, limit/offset pagination.
 *   **📊 Aggregation:** Built-in `count`, `sum`, `avg`, `min`, `max` — no SQL required.
+*   **📈 Streaming Reporting & Joins:** Single-pass `groupBy`/`having`, `countDistinct`, `median`, `percentile`, `stdDev`, time-series windows (`bucketByTime`), `topNPerGroupBy`, and cross-collection `db.join(...)`.
+*   **⚡ Multi-Index Intersection & Byte-Bounded Cache:** `KoreQuery` intersects multiple secondary indexes automatically, backed by a byte-bounded LRU `DocumentCache` (`maxDocumentCacheMb`).
 *   **✏️ Partial Updates:** Modify individual fields without rewriting the entire document.
 *   **🔗 Secondary Indexes:** O(log N) lookups with reverse-pointer staleness detection.
 *   **📡 Reactive Flows:** `observeById()` and `observeAll()` for real-time UI updates.
 
 ### 🤖 Vector Engine
-*   **🧠 HNSW Index:** Sub-millisecond Approximate Nearest Neighbor search with RNG pruning heuristic.
+*   **🧠 HNSW Index:** Sub-millisecond Approximate Nearest Neighbor search with Layer-0 `Mmax0 = 2*M` RNG heuristic pruning (`keepPrunedConnections`).
+*   **💾 Disk-Backed Mutable Vectors (`DiskVectorStore`):** Enable `diskBacked = true` and `vectorCacheBytes` to keep raw FP32 vectors off-heap in a positional `FileChannel` store with LRU caching and prefix-only reads.
 *   **⚡ 16-Lane SIMD Unrolled Kernels:** Dot product, Euclidean, Manhattan, and Cosine vector operations optimized for ARM NEON and AVX.
 *   **📦 Product Quantization (PQ 32×):** 32× vector compression with Asymmetric Distance Computation (ADC) executing **6.3M distance evaluations/sec**.
 *   **🧬 Hybrid Search:** Pre-filtered HNSW traversal with 10 metadata operators (`eq`, `gt`, `lt`, `inList`, `contains`...).
@@ -92,7 +113,11 @@ Explore the comprehensive documentation portal in the [`docs/`](docs/index.md) f
 *   **Graph-First:** Traverse relationships → rerank by vector similarity.
 
 ### 🏗️ Core Engine & Production Hardening
-*   **🔒 True MVCC ACID Engine:** Multi-Version Concurrency Control with Snapshot Isolation, optimistic conflict detection, and **30,800+ committed ACID tx/sec**.
+*   **🔒 True MVCC ACID Engine:** Multi-Version Concurrency Control with Snapshot Isolation (point reads, range/prefix scans, and queries), optimistic conflict detection, and **30,800+ committed ACID tx/sec**.
+*   **🛡️ Configurable `DurabilityPolicy`:** Choose `SyncAlways`, `PeriodicSync(intervalMs)`, or `OsBuffered` per workload without giving up WAL CRC32 crash recovery.
+*   **🔍 Built-in Debug `KoreInspectorServer`:** Loopback-only HTTP/JSON server and embedded offline web UI for live inspection (auto-stripped by R8 in release builds when guarded by `BuildConfig.DEBUG`).
+*   **🧩 Reflection-Free `SSTableIoMode.FILE_CHANNEL`:** Uses positional `FileChannel` (`pread`) without `MappedByteBuffer` or hidden cleaner reflection; `AUTO` falls back automatically.
+*   **📦 Frozen `golden_v1` Format Compatibility:** Backward-compatibility binary fixtures and power-loss/F2FS upgrade torture tests guard the on-disk format contract.
 *   **🗜️ LZ4 High-Speed Block Compression:** Zero-dependency pure-Kotlin LZ4 codec delivering **1.05 GB/s** decompression throughput.
 *   **⚡ 2-Tier Block Cache:** Sub-microsecond LRU block cache directly integrated into SSTable readers.
 *   **🛡️ Multi-Process File Locking:** Exclusive OS-level `FileLock` (`kore.lock`) preventing concurrent process corruption (`DatabaseLockedException`).
@@ -321,6 +346,8 @@ val vectors = database.vectorCollection("embeddings") {
     efConstruction = 200                     // Build-time quality
     efSearch = 50                            // Search-time quality
     namespace = "user_123"                   // Multi-tenant isolation
+    diskBacked = true                        // Keep raw FP32 vectors off-heap via DiskVectorStore
+    vectorCacheBytes = 8L * 1024L * 1024L    // 8 MB LRU cache budget (auto-trimmed on low RAM)
 }
 ```
 
@@ -398,6 +425,8 @@ println(vectors.stats())    // Index health monitoring
 | `insertBatch(vectors, metadataMap?)` | High-throughput batch insert. |
 | `insertMultiVector(id, vectors, metadata?)` | Multiple named vectors per doc. |
 | `search(query, limit, filter?)` | HNSW search with metadata filtering. |
+| `searchPrefixFunnel(query, limit, coarseDims, oversampleFactor)` | Two-stage prefix-truncated coarse-to-fine HNSW search. |
+| `searchMMR(query, limit, fetchK, diversityLambda)` | Maximal Marginal Relevance diversity-reranked search. |
 | `searchField(field, query, limit)` | Search a specific vector field. |
 | `delete(id)` / `deleteBatch(ids)` | Soft-delete with tombstones. |
 | `update(id, vector, metadata?)` | Update vector + metadata. |
@@ -703,10 +732,10 @@ secrets.insert("note_1", SecretNote("Super secret token"))
 Reduce on-disk storage footprint by over 50% using built-in or custom compression codecs:
 
 ```kotlin
-// Use Deflate or Gzip compression
+// Use LZ4 (fastest), Deflate, or Gzip compression
 val database = KoreDatabase(
     directory = File(context.filesDir, "compressed_db"),
-    compressionCodec = DeflateCompressionCodec() // or GzipCompressionCodec
+    compressionCodec = Lz4CompressionCodec() // or DeflateCompressionCodec(), GzipCompressionCodec()
 )
 ```
 
@@ -745,11 +774,139 @@ users.importFromCsv(
 
 ---
 
-### 🔄 Full MVCC Snapshot Isolation, Reporting & Joins
-- **True Point-in-Time MVCC:** Both point lookups (`getById`) and range/prefix/query scans (`getByIdRange`, `getByIdPrefix`, `getAll`, `count`, `query`) execute under snapshot isolation with bounded undo/commit history GC, `AutoCloseable` rollback safety, `db.transactionWithRetry(...)`, and automatic post-commit sync to reactive `Flow`s, BM25 `FtsIndex`, and `CdcManager`.
-- **Streaming Reporting & Cross-Collection Joins:** Single-pass `groupBy` / `having`, `countDistinct`, `stdDev`, `median`, `percentile`, multi-key sorting with bounded Top-K heaps, `topNPerGroupBy`, `bucketByTime` (`runningSum`, `movingAverage`, `delta`), and adaptive `db.join(...)` (`onRightId`, `onRightIndex`, and hash join `on`).
-- **Disk-Backed Mutable Vectors:** Enable `diskBacked = true` and `vectorCacheBytes` in `vectorCollection { ... }` to keep raw FP32 vectors off-heap in a positional `FileChannel` `DiskVectorStore` with LRU caching and prefix-only reads.
-- **Reflection-Free SSTable Fallback:** `SSTableIoMode.FILE_CHANNEL` avoids `MappedByteBuffer` and hidden cleaner reflection completely; `SSTableIoMode.AUTO` falls back automatically if explicit unmapping is unavailable.
+## 📊 Streaming Reporting & Cross-Collection Joins
+
+Run single-pass analytical aggregations, percentiles, time-series window functions, and cross-collection joins without materializing intermediate `List<Double>` allocations:
+
+```kotlin
+val customers = database.binaryCollection<Customer>("customers")
+val orders = database.binaryCollection<Order>("orders")
+orders.registerProperty("category") { it.category }
+orders.registerProperty("amount") { it.amount.toString() }
+
+// 1. Single-pass overall stats (countDistinct, median, percentile, stdDev)
+val overall = orders.query().aggregate {
+    count()
+    countDistinct("customer")
+    sum("amount")
+    avg("amount")
+    median("amount")
+    percentile("amount", 95.0)
+    stdDev("amount")
+}
+
+// 2. GROUP BY + HAVING + metric sorting
+val byCategory = orders.query()
+    .groupBy("category")
+    .aggregate {
+        sum("amount") { it.amount }
+        avg("amount") { it.amount }
+        countDistinct("buyers") { it.customerId }
+    }
+    .having { it.count >= 2L }
+    .sortByMetric("sum(amount)", descending = true)
+    .execute()
+
+// 3. Cross-collection join (also supports onRightIndex and hash join `on`)
+val revenueByRegion = database.join(orders, customers)
+    .innerJoin()
+    .onRightId { it.customerId }
+    .groupBy { _, c -> c!!.region }
+    .aggregate { sum("amount") { it.left.amount } }
+    .sortByMetric("sum(amount)", descending = true)
+    .execute()
+
+// 4. Time-series daily buckets with running sum, MA-2, and delta
+val series = orders.query()
+    .bucketByTime(TimeBucket.DAY) { it.timestampMs }
+    .aggregate { sum("amount") { it.amount } }
+    .runningSum("sum(amount)")
+    .movingAverage("sum(amount)", windowSize = 2)
+    .delta("sum(amount)")
+    .execute()
+
+// 5. Bounded per-group Top-N heaps
+val topPerCategory = orders.query().topNPerGroupBy(
+    n = 1,
+    descending = true,
+    groupBy = { it.category },
+    orderBy = { it.amount }
+)
+```
+
+---
+
+## 🔒 Full MVCC Snapshot Isolation & Reactive Sync
+
+Both point lookups and range/prefix/query scans execute under true point-in-time Snapshot Isolation with bounded undo/commit history GC, `AutoCloseable` rollback safety, optimistic retry, and automatic post-commit sync to reactive `Flow`s, BM25 `FtsIndex`, and `CdcManager`:
+
+```kotlin
+// 1. Read-skew-free snapshot across concurrent transactions
+val tx1 = database.beginTransaction()
+val tx2 = database.beginTransaction()
+tx2.collection<BankAccount>("accounts").apply {
+    insert("acc_a", BankAccount("acc_a", "Alice", 800.0))
+    insert("acc_c", BankAccount("acc_c", "Charlie", 250.0))
+}
+tx2.commit()
+
+val tx1View = tx1.collection<BankAccount>("accounts")
+val seenBalance = tx1View.getById("acc_a")?.balance       // Still sees pre-commit snapshot
+val seenPrefix = tx1View.getByIdPrefix("acc_")            // Hides newly committed acc_c
+tx1.rollback()
+
+// 2. Atomic multi-doc transfer with optimistic conflict retry
+database.transactionWithRetry(maxRetries = 10) { tx ->
+    val col = tx.collection<BankAccount>("accounts")
+    val from = col.getById("acc_a")!!
+    val to = col.getById("acc_b")!!
+    col.insert("acc_a", from.copy(balance = from.balance - 150.0))
+    col.insert("acc_b", to.copy(balance = to.balance + 150.0))
+}
+
+// 3. AutoCloseable safety: uncommitted transactions roll back automatically
+database.beginTransaction().use { tx ->
+    tx.collection<BankAccount>("accounts")
+        .insert("acc_ghost", BankAccount("acc_ghost", "RolledBack", 9999.0))
+}
+```
+
+---
+
+## 🔍 Built-in Debug Inspector (`KoreInspectorServer`)
+
+Inspect collections, documents, metrics, queries, and vector search live from your laptop browser over loopback (`127.0.0.1` only) with zero external dependencies:
+
+```kotlin
+if (BuildConfig.DEBUG) {
+    database.startInspector(port = 8787, readOnly = false)
+}
+```
+
+Forward the port from Android Studio's terminal and open `http://127.0.0.1:8787`:
+
+```bash
+adb forward tcp:8787 tcp:8787
+```
+
+> `com.pankaj.koredb.inspector.**` is intentionally omitted from `consumer-rules.pro` so R8 strips the inspector server and embedded web UI automatically from release builds.
+
+---
+
+## 📱 Modular Sample Showcase App
+
+The `:app` module includes a runnable Material 3 Compose showcase demonstrating every major KoreDB v0.3.0 capability across focused demo files under [`app/src/main/java/com/pankaj/koredb/sample/`](app/src/main/java/com/pankaj/koredb/sample/):
+
+| Demo File | What It Showcases |
+| :--- | :--- |
+| [`DocumentAndSearchDemo.kt`](app/src/main/java/com/pankaj/koredb/sample/DocumentAndSearchDemo.kt) | Typed CRUD, secondary/numeric indexes, Query DSL, BM25 FTS |
+| [`ReportingAndJoinsDemo.kt`](app/src/main/java/com/pankaj/koredb/sample/ReportingAndJoinsDemo.kt) | Streaming aggregations, `GROUP BY`/`HAVING`, percentiles, `db.join(...)`, time-series windows |
+| [`MvccTransactionDemo.kt`](app/src/main/java/com/pankaj/koredb/sample/MvccTransactionDemo.kt) | Snapshot-isolated point + prefix scans, `transactionWithRetry`, `AutoCloseable` rollback, CDC |
+| [`VectorAndHybridRagDemo.kt`](app/src/main/java/com/pankaj/koredb/sample/VectorAndHybridRagDemo.kt) | `DiskVectorStore`, metadata pre-filtering, Prefix-64 funnel, BM25 + vector RRF hybrid search |
+| [`GraphAndMemoryDemo.kt`](app/src/main/java/com/pankaj/koredb/sample/GraphAndMemoryDemo.kt) | Property graphs, algorithms, cognitive memory pyramid, bi-temporal facts |
+| [`EnterpriseAndInspectorDemo.kt`](app/src/main/java/com/pankaj/koredb/sample/EnterpriseAndInspectorDemo.kt) | AES-256-GCM + `FILE_CHANNEL`, snapshot backup, integrity check, live `KoreInspectorServer` |
+
+---
 
 ### 🛡️ Enterprise-Grade Reliability
 
@@ -773,7 +930,7 @@ KoreDB follows the classic LSM-Tree pattern used by **Bigtable**, **Cassandra**,
 2.  **MemTable:** Updates in-memory sorted tree. Write is complete and readable instantly.
 
 ### 📖 The Read Path (Multi-Tiered Lookup)
-1.  **Object Cache:** LRU cache (up to 65K objects) bypasses JSON deserialization.
+1.  **Document Cache:** Byte-bounded LRU `DocumentCache` (`maxDocumentCacheMb`, auto-trimmed via Android `ComponentCallbacks2`) bypasses CBOR deserialization.
 2.  **MemTable:** Check RAM first.
 3.  **Bloom Filter:** Probabilistic check avoids 99% of unnecessary disk I/O.
 4.  **SSTables:** Binary search on disk files using Sparse Index.
