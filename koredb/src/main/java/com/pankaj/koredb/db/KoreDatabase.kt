@@ -41,14 +41,36 @@ class KoreDatabase(
     val targetSchemaVersion: Int = 1,
     val minFreeSpaceBytes: Long = 10 * 1024 * 1024L,
     val enableCdc: Boolean = true,
+    val durabilityPolicy: com.pankaj.koredb.engine.DurabilityPolicy = com.pankaj.koredb.engine.DurabilityPolicy.OsBuffered,
+    val blockCacheSizeBytes: Long = com.pankaj.koredb.foundation.BlockCache.DEFAULT_CACHE_SIZE_BYTES,
+    val maxDocumentCacheBytes: Long = com.pankaj.koredb.core.DocumentCache.DEFAULT_MAX_BYTES,
+    private val initialCompactionFilter: com.pankaj.koredb.engine.CompactionFilter? = null,
+    val ioMode: com.pankaj.koredb.foundation.SSTableIoMode = com.pankaj.koredb.foundation.SSTableIoMode.AUTO,
     private val onMigrate: ((db: KoreDatabase, oldVersion: Int, newVersion: Int) -> Unit)? = null
 ) {
+
+    val mvccManager = com.pankaj.koredb.engine.mvcc.MvccManager()
 
     /**
      * The underlying storage engine. 
      * Initialized lazily to ensure [KoreAndroid.create] is non-blocking on the UI thread.
      */
-    val engine: KoreDB by lazy { KoreDB(directory, crypto, compressionCodec, minFreeSpaceBytes) }
+    val engine: KoreDB by lazy {
+        KoreDB(
+            directory = directory,
+            crypto = crypto,
+            compressionCodec = compressionCodec,
+            minFreeSpaceBytes = minFreeSpaceBytes,
+            durabilityPolicy = durabilityPolicy,
+            blockCacheSizeBytes = blockCacheSizeBytes,
+            compactionFilter = initialCompactionFilter,
+            ioMode = ioMode
+        ).also { dbEngine ->
+            dbEngine.onExternalWriteGuard = { batch, writeAction ->
+                mvccManager.executeExternalWriteWithUndo(batch, dbEngine::getRaw, writeAction)
+            }
+        }
+    }
     val cdcManager: com.pankaj.koredb.cdc.CdcManager by lazy { com.pankaj.koredb.cdc.CdcManager(engine, enabled = enableCdc) }
     
     private val collections = ConcurrentHashMap<String, KoreCollection<*>>()
@@ -177,8 +199,9 @@ class KoreDatabase(
         val cacheKey = "$name:${serializer.descriptor.serialName}"
         return collections.getOrPut(cacheKey) {
             val koreSerializer = KotlinxKoreSerializer(serializer)
-            val col = KoreCollection(name, engine, koreSerializer)
+            val col = KoreCollection(name, engine, koreSerializer, maxDocumentCacheBytes = maxDocumentCacheBytes)
             col.cdcManager = cdcManager
+            com.pankaj.koredb.core.KoreAnnotationIndexer.autoConfigure(col, serializer)
             col
         } as KoreCollection<T>
     }
@@ -200,8 +223,9 @@ class KoreDatabase(
         val cacheKey = "binary:$name:${serializer.descriptor.serialName}"
         return collections.getOrPut(cacheKey) {
             val koreSerializer = com.pankaj.koredb.core.CborKoreSerializer(serializer)
-            val col = KoreCollection(name, engine, koreSerializer)
+            val col = KoreCollection(name, engine, koreSerializer, maxDocumentCacheBytes = maxDocumentCacheBytes)
             col.cdcManager = cdcManager
+            com.pankaj.koredb.core.KoreAnnotationIndexer.autoConfigure(col, serializer)
             col
         } as KoreCollection<T>
     }
@@ -214,7 +238,7 @@ class KoreDatabase(
         ensureMigrated()
         val cacheKey = "$name:${serializer.serialName}"
         return collections.getOrPut(cacheKey) {
-            val col = KoreCollection(name, engine, serializer)
+            val col = KoreCollection(name, engine, serializer, maxDocumentCacheBytes = maxDocumentCacheBytes)
             col.cdcManager = cdcManager
             col
         } as KoreCollection<T>
@@ -235,6 +259,40 @@ class KoreDatabase(
     }
 
     /**
+     * Trims in-memory caches under memory pressure (e.g. from Android `ComponentCallbacks2`).
+     *
+     * @param aggressive If true, clears block cache, document caches, and FTS posting caches completely.
+     *                   If false, trims document caches to 50% and evicts FTS posting caches.
+     */
+    fun trimMemory(aggressive: Boolean) {
+        if (aggressive) {
+            engine.blockCache.clear()
+            collections.values.forEach { col ->
+                col.clearCache()
+                col.ftsIndex.evictPostingCache()
+            }
+            vectorCollections.values.forEach { vc ->
+                vc.trimVectorCache(aggressive = true)
+            }
+        } else {
+            collections.values.forEach { col ->
+                col.trimCache(0.5f)
+                col.ftsIndex.evictPostingCache()
+            }
+            vectorCollections.values.forEach { vc ->
+                vc.trimVectorCache(aggressive = false)
+            }
+        }
+    }
+
+    /**
+     * Configures or clears a pluggable [com.pankaj.koredb.engine.CompactionFilter] invoked during LSM compaction.
+     */
+    fun setCompactionFilter(filter: com.pankaj.koredb.engine.CompactionFilter?) {
+        engine.compactionFilter = filter
+    }
+
+    /**
      * Selectively invalidates modified keys from the document caches.
      */
     fun invalidateCachedDocuments(keys: Set<String>) {
@@ -243,9 +301,14 @@ class KoreDatabase(
                 val parts = key.split(":")
                 if (parts.size >= 3) {
                     val collName = parts[1]
-                    val id = parts.subList(2, parts.size).joinToString(":")
+                    val escapedId = parts.subList(2, parts.size).joinToString(":")
+                    val id = if (escapedId.indexOf('%') == -1) {
+                        escapedId
+                    } else {
+                        escapedId.replace("%3A", ":").replace("%25", "%")
+                    }
                     for ((k, col) in collections) {
-                        if (k == collName || k.startsWith("$collName:")) {
+                        if (k == collName || k.startsWith("$collName:") || k.startsWith("binary:$collName:")) {
                             col.invalidateCache(id)
                         }
                     }
@@ -318,14 +381,44 @@ class KoreDatabase(
         }
     }
 
-    val mvccManager = com.pankaj.koredb.engine.mvcc.MvccManager()
+    /**
+     * Creates or retrieves a [KoreVectorCollection] specifying dimensions and metric.
+     */
+    fun vectorCollection(
+        name: String,
+        dimensions: Int = 0,
+        metric: com.pankaj.koredb.hnsw.DistanceMetric = com.pankaj.koredb.hnsw.DistanceMetric.COSINE
+    ): KoreVectorCollection = vectorCollection(name) {
+        if (dimensions > 0) this.dimensions = dimensions
+        this.metric = metric
+    }
 
     /**
-     * Begins an explicit MVCC transaction under Snapshot Isolation.
+     * Begins an explicit MVCC transaction under true point-in-time Snapshot Isolation.
      */
     fun beginTransaction(): com.pankaj.koredb.engine.mvcc.MvccTransaction {
-        val snapshot = mvccManager.beginSnapshot()
-        return com.pankaj.koredb.engine.mvcc.MvccTransaction(this, snapshot, mvccManager)
+        val (txId, snapshot) = mvccManager.registerTransaction()
+        return com.pankaj.koredb.engine.mvcc.MvccTransaction(this, snapshot, mvccManager, txId)
+    }
+
+    /**
+     * Executes a transactional block under Snapshot Isolation, automatically retrying on
+     * [com.pankaj.koredb.engine.mvcc.MvccConflictException] up to [maxRetries] times.
+     */
+    fun <R> transactionWithRetry(
+        maxRetries: Int = 5,
+        block: (com.pankaj.koredb.engine.mvcc.MvccTransaction) -> R
+    ): R {
+        require(maxRetries >= 1) { "maxRetries must be >= 1, got $maxRetries" }
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                return transaction(block)
+            } catch (e: com.pankaj.koredb.engine.mvcc.MvccConflictException) {
+                if (attempt >= maxRetries) throw e
+            }
+        }
     }
 
     /**
@@ -398,6 +491,85 @@ class KoreDatabase(
     }
 
     /**
+     * Creates or retrieves a 4-Layer Cognitive Memory Pyramid ([com.pankaj.koredb.memory.KoreMemoryPyramid]).
+     * Coordinates L0 raw LZ4 evidence, L1 dual-indexed atomic facts, L2 scenario clusters, and L3 persona/invariants.
+     */
+    fun memoryPyramid(
+        name: String = "default"
+    ): com.pankaj.koredb.memory.KoreMemoryPyramid {
+        val evidenceCol = binaryCollection<com.pankaj.koredb.memory.L0Evidence>("koredb_memory_${name}_l0_evidence")
+        val vecCol = vectorCollection("koredb_memory_${name}_vectors") {
+            dimensions = 0
+            metric = com.pankaj.koredb.hnsw.DistanceMetric.COSINE
+        }
+        val fts = com.pankaj.koredb.fts.FtsIndex("koredb_memory_${name}_facts", engine)
+        return com.pankaj.koredb.memory.KoreMemoryPyramid(
+            db = this,
+            graph = graph(),
+            evidenceCollection = evidenceCol,
+            vectorCollection = vecCol,
+            ftsIndex = fts
+        )
+    }
+
+    /**
+     * Creates an Inspection Mirror ([com.pankaj.koredb.memory.KoreMemoryInspector]) for generating Markdown reports
+     * and live Mermaid visualizations of the cognitive memory state.
+     */
+    fun memoryInspector(
+        pyramid: com.pankaj.koredb.memory.KoreMemoryPyramid? = null
+    ): com.pankaj.koredb.memory.KoreMemoryInspector {
+        return com.pankaj.koredb.memory.KoreMemoryInspector(pyramid ?: memoryPyramid())
+    }
+
+    /**
+     * Creates or retrieves an On-Device Semantic LLM Response Cache ([com.pankaj.koredb.ai.KoreSemanticCache]).
+     *
+     * @param name Logical name for the semantic cache (default `"semantic_cache"`).
+     * @param dimensions Embedding dimensionality (optional; required if `quantization = true`).
+     * @param similarityThreshold Minimum cosine similarity for a cache hit (default `0.90f`).
+     * @param defaultTtlMs Optional default TTL in milliseconds for cached LLM responses.
+     */
+    fun semanticCache(
+        name: String = "semantic_cache",
+        dimensions: Int = 0,
+        similarityThreshold: Float = 0.90f,
+        defaultTtlMs: Long? = null
+    ): com.pankaj.koredb.ai.KoreSemanticCache {
+        val entryCol = binaryCollection<com.pankaj.koredb.ai.SemanticCacheEntry>("scache_doc_$name")
+        val vecCol = vectorCollection("scache_vec_$name") {
+            this.dimensions = dimensions
+            this.metric = com.pankaj.koredb.hnsw.DistanceMetric.COSINE
+        }
+        return com.pankaj.koredb.ai.KoreSemanticCache(
+            entryCollection = entryCol,
+            vectorCollection = vecCol,
+            defaultSimilarityThreshold = similarityThreshold,
+            defaultTtlMs = defaultTtlMs
+        )
+    }
+
+    /**
+     * Creates a zero-dependency On-Device Embedding Pipeline ([com.pankaj.koredb.ai.KoreEmbeddingPipeline])
+     * with LRU caching, multi-resolution prefix dimension slicing, and 16-lane L2 normalization.
+     */
+    fun embeddingPipeline(
+        targetDimensions: Int? = null,
+        normalizeL2: Boolean = true,
+        maxCacheEntries: Int = 2048,
+        batchEmbedder: (suspend (List<String>) -> List<FloatArray>)? = null,
+        embedder: suspend (String) -> FloatArray
+    ): com.pankaj.koredb.ai.KoreEmbeddingPipeline {
+        return com.pankaj.koredb.ai.KoreEmbeddingPipeline(
+            targetDimensions = targetDimensions,
+            normalizeL2 = normalizeL2,
+            maxCacheEntries = maxCacheEntries,
+            batchEmbedder = batchEmbedder,
+            embedder = embedder
+        )
+    }
+
+    /**
      * Retrieves or creates a Key-Value cache instance.
      * Offers the highest performance for storing raw primitives/byte arrays.
      */
@@ -418,6 +590,49 @@ class KoreDatabase(
      */
     suspend fun deleteRaw(key: ByteArray) {
         engine.deleteRaw(key)
+    }
+
+    internal fun getRegisteredCollections(): Map<String, KoreCollection<*>> = collections
+
+    internal fun getRegisteredVectorCollections(): Map<String, KoreVectorCollection> = vectorCollections
+
+    /**
+     * Starts an adaptive cross-collection join query between [left] and [right].
+     */
+    fun <L : Any, R : Any> join(
+        left: KoreCollection<L>,
+        right: KoreCollection<R>
+    ): com.pankaj.koredb.core.KoreJoinQuery<L, R> =
+        com.pankaj.koredb.core.KoreJoinQuery(leftSource = { left.asSequence() }, right = right)
+
+    /**
+     * Starts an adaptive cross-collection join query from a filtered [left] query to [right].
+     */
+    fun <L : Any, R : Any> join(
+        left: com.pankaj.koredb.core.KoreQuery<L>,
+        right: KoreCollection<R>
+    ): com.pankaj.koredb.core.KoreJoinQuery<L, R> =
+        com.pankaj.koredb.core.KoreJoinQuery(leftSource = { left.matchingSequence() }, right = right)
+
+    /**
+     * Starts a loopback-only live database inspector web server (recommended for debug builds via
+     * `adb forward tcp:<port> tcp:<port>`). Automatically stops when [close] is called.
+     */
+    fun startInspector(
+        port: Int = 8787,
+        readOnly: Boolean = false
+    ): com.pankaj.koredb.inspector.KoreInspectorServer {
+        val server = com.pankaj.koredb.inspector.KoreInspectorServer(
+            db = this,
+            port = port,
+            readOnly = readOnly
+        ).start()
+        val existingOnClose = onCloseCallback
+        onCloseCallback = {
+            server.stop()
+            existingOnClose?.invoke()
+        }
+        return server
     }
 
     /**

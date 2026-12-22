@@ -16,10 +16,9 @@
 
 package com.pankaj.koredb.foundation
 
-import java.nio.ByteBuffer
-
 /**
  * An iterator for traversing the key-value pairs within a single SSTable.
+ * Works seamlessly in both [SSTableIoMode.MMAP] and reflection-free [SSTableIoMode.FILE_CHANNEL] modes.
  */
 class SSTableIterator(
     private val reader: SSTableReader,
@@ -29,39 +28,28 @@ class SSTableIterator(
     private val endKey: ByteArray? = null
 ) : KoreIterator {
 
-    private val buffer: ByteBuffer = reader.getBufferSnapshot()
-    private val dataEndOffset = reader.dataEndOffset
+    private val cursor: SSTableReader.SSTableCursor = reader.createCursor(startOffset)
+    private val dataEndOffset: Long = cursor.dataEndOffset
 
     override var currentKey: ByteArray? = null
         private set
 
     // Store metadata for lazy and sequential value loading
-    private var valueOffset: Int = -1
+    private var valueOffset: Long = -1L
     private var valueSize: Int = -1
     private var valueRead: Boolean = false
 
     init {
-        buffer.position(startOffset)
         advance()
     }
 
     override fun value(): ByteArray? {
-        if (valueOffset == -1) return null
+        if (valueOffset == -1L) return null
         if (valueSize == 0) return EMPTY_BYTE_ARRAY
 
-        // Optimization: If we are already at the valueOffset, this is a sequential read.
-        // If not (e.g., value() called multiple times or out of order), we must jump.
-        val currentPos = buffer.position()
-        if (currentPos != valueOffset) {
-            buffer.position(valueOffset)
-        }
-
-        val valueBytes = ByteArray(valueSize)
-        buffer.get(valueBytes)
+        val valueBytes = cursor.readBytesExact(valueOffset, valueSize)
         valueRead = true
-        
-        // No need to restore position if we are doing a range scan, 
-        // as advance() will handle the skip if valueRead is false.
+        cursor.seek(valueOffset + valueSize.toLong())
         return if (currentKey != null && SSTable.isVectorKey(currentKey!!)) valueBytes else reader.decompressValue(valueBytes)
     }
 
@@ -69,52 +57,49 @@ class SSTableIterator(
      * Advances the iterator to the next key-value pair.
      */
     override fun advance(): Boolean {
-        // If the previous value was NOT read, we must skip it now to maintain position.
-        if (valueOffset != -1 && !valueRead) {
-            buffer.position(valueOffset + valueSize)
+        if (valueOffset != -1L && !valueRead) {
+            cursor.seek(valueOffset + valueSize.toLong())
         }
 
-        while (buffer.position() < dataEndOffset) {
-            val keyOffset = buffer.position()
-            val keySize = buffer.getInt()
-            val vSize = buffer.getInt()
+        while (cursor.position < dataEndOffset) {
+            val recordOffset = cursor.position
+            val packed = cursor.readRecordHeader()
+            val keySize = (packed ushr 32).toInt()
+            val vSize = (packed and 0xFFFFFFFFL).toInt()
+            val keyOffset = recordOffset + 8L
 
-            // 1. Skip keys before startKey (optimized with zero-allocation comparison)
-            if (startKey != null) {
-                val cmp = reader.compareBufferWithKey(buffer, keyOffset + 8, keySize, startKey!!)
+            // 1. Skip keys before startKey
+            val sk = startKey
+            if (sk != null) {
+                val cmp = cursor.compareKeyAt(keyOffset, keySize, sk)
                 if (cmp < 0) {
-                    buffer.position(keyOffset + 8 + keySize + vSize) // Skip key and value bytes
+                    cursor.seek(keyOffset + keySize.toLong() + vSize.toLong())
                     continue
                 }
-                // Target range reached
                 startKey = null
             }
 
-            // 2. Early termination if we've passed the endKey
-            // endKey is exclusive, so if currentKey >= endKey, we terminate.
+            // 2. Early termination if we've passed the exclusive endKey
             if (endKey != null) {
-                val cmp = reader.compareBufferWithKey(buffer, keyOffset + 8, keySize, endKey)
+                val cmp = cursor.compareKeyAt(keyOffset, keySize, endKey)
                 if (cmp >= 0) {
                     break
                 }
             }
 
-            // Valid key found. Now allocate it so it can be used in the PriorityQueue.
-            val keyBytes = ByteArray(keySize)
-            buffer.get(keyBytes)
-
-            currentKey = keyBytes
-            valueOffset = buffer.position()
+            currentKey = cursor.readBytesExact(keyOffset, keySize)
+            valueOffset = keyOffset + keySize.toLong()
             valueSize = vSize
-            valueRead = false // Value is now pending
+            valueRead = false
+            cursor.seek(valueOffset)
             return true
         }
 
         currentKey = null
-        valueOffset = -1
+        valueOffset = -1L
         valueSize = -1
         valueRead = false
-        buffer.position(dataEndOffset.toInt()) 
+        cursor.seek(dataEndOffset)
         return false
     }
 

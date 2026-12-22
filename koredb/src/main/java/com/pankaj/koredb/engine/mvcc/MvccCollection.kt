@@ -21,10 +21,9 @@ import com.pankaj.koredb.core.KoreCollection
 /**
  * A typed collection interface bound to an active [MvccTransaction].
  *
- * All operations execute within the transaction's Snapshot Isolation context.
- * Reads observe mutations made by this transaction as well as the snapshot state.
- * Writes are accumulated in the transaction buffer and committed atomically when
- * the transaction finishes without conflict.
+ * All point reads AND range/prefix/all/query scans execute within the transaction's
+ * Snapshot Isolation context, observing both snapshot state and this transaction's uncommitted writes.
+ * On commit, reactive Kotlin Flows, BM25 FTS indexes, and CDC logs are updated automatically.
  */
 class MvccCollection<T : Any>(
     val tx: MvccTransaction,
@@ -32,9 +31,6 @@ class MvccCollection<T : Any>(
 ) {
     /**
      * Reads a document by ID within the transaction's isolated snapshot.
-     *
-     * @param id The document ID.
-     * @return The document if found, or null.
      */
     fun getById(id: String): T? {
         val key = collection.makeDocKey(id)
@@ -43,24 +39,65 @@ class MvccCollection<T : Any>(
     }
 
     /**
+     * Snapshot-isolated range scan returning documents with IDs in `[startId, endId)`.
+     */
+    fun getByIdRange(startId: String, endId: String): List<T> {
+        val startKey = collection.makeDocKey(startId)
+        val endKey = collection.makeDocKey(endId)
+        val pairs = tx.getRangeWithKeysRaw(startKey, endKey)
+        return pairs.map { collection.internalSerializer.deserialize(it.second) }
+    }
+
+    /**
+     * Snapshot-isolated prefix scan returning documents whose IDs begin with [idPrefix].
+     */
+    fun getByIdPrefix(idPrefix: String): List<T> {
+        val prefixBytes = collection.makeDocKey(idPrefix)
+        val pairs = tx.getByPrefixWithKeysRaw(prefixBytes)
+        return pairs.map { collection.internalSerializer.deserialize(it.second) }
+    }
+
+    /**
+     * Returns all documents visible in the transaction's isolated snapshot.
+     */
+    fun getAll(): List<T> {
+        val pairs = tx.getByPrefixWithKeysRaw(collection.makeDocPrefix())
+        return pairs.map { collection.internalSerializer.deserialize(it.second) }
+    }
+
+    /**
+     * Returns the count of documents visible in the transaction's isolated snapshot.
+     */
+    fun count(): Int = tx.getByPrefixWithKeysRaw(collection.makeDocPrefix()).size
+
+    /**
+     * Filters all documents visible in the transaction's isolated snapshot using [predicate].
+     */
+    fun query(predicate: (T) -> Boolean): List<T> {
+        val pairs = tx.getByPrefixWithKeysRaw(collection.makeDocPrefix())
+        val out = ArrayList<T>()
+        for ((_, raw) in pairs) {
+            val doc = collection.internalSerializer.deserialize(raw)
+            if (predicate(doc)) out.add(doc)
+        }
+        return out
+    }
+
+    /**
      * Inserts or replaces a document in the transaction's private write buffer.
-     *
-     * @param id Unique identifier for the document.
-     * @param document The document instance to store.
      */
     fun insert(id: String, document: T) {
         val key = collection.makeDocKey(id)
         val bytes = collection.internalSerializer.serialize(document)
         tx.putRaw(key, bytes)
+        collection.stageSecondaryIndices(id, document) { idxKey, marker ->
+            tx.putRaw(idxKey, marker)
+        }
+        tx.recordStagedDocEvent(collection, id, document, bytes, isDelete = false)
     }
 
     /**
      * Updates an existing document atomically within the transaction.
-     *
-     * @param id Document identifier.
-     * @param transform Function to apply to the existing document.
-     * @return The updated document instance.
-     * @throws NoSuchElementException if the document does not exist.
      */
     fun update(id: String, transform: (T) -> T): T {
         val existing = getById(id)
@@ -72,11 +109,10 @@ class MvccCollection<T : Any>(
 
     /**
      * Deletes a document by ID within the transaction's private write buffer.
-     *
-     * @param id The document ID to delete.
      */
     fun delete(id: String) {
         val key = collection.makeDocKey(id)
         tx.deleteRaw(key)
+        tx.recordStagedDocEvent(collection, id, null, null, isDelete = true)
     }
 }

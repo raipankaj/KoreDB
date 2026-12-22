@@ -15,8 +15,9 @@ import java.util.concurrent.ConcurrentHashMap
 class MvccTransaction(
     val db: KoreDatabase,
     val snapshotTimestamp: Long,
-    private val manager: MvccManager
-) {
+    private val manager: MvccManager,
+    internal val txId: Long = -1L
+) : AutoCloseable {
 
     private val writeBuffer = ConcurrentHashMap<String, Pair<ByteArray, ByteArray>>()
     private val readKeys = ConcurrentHashMap.newKeySet<String>()
@@ -27,10 +28,89 @@ class MvccTransaction(
     @Volatile
     private var isAborted = false
 
+    internal class StagedDocEvent(
+        val collection: com.pankaj.koredb.core.KoreCollection<*>,
+        val id: String,
+        val doc: Any?,
+        val serializedBytes: ByteArray?,
+        val isDelete: Boolean
+    )
+
+    private val stagedDocEvents = LinkedHashMap<Pair<String, String>, StagedDocEvent>()
+
+    internal fun recordStagedDocEvent(
+        collection: com.pankaj.koredb.core.KoreCollection<*>,
+        id: String,
+        doc: Any?,
+        serializedBytes: ByteArray?,
+        isDelete: Boolean
+    ) {
+        synchronized(stagedDocEvents) {
+            stagedDocEvents[collection.name to id] = StagedDocEvent(collection, id, doc, serializedBytes, isDelete)
+        }
+    }
+
+    /**
+     * Snapshot-isolated range scan over `[startKey, endKey)`, merging engine state,
+     * MVCC undo history, and this transaction's uncommitted write buffer.
+     */
+    fun getRangeWithKeysRaw(startKey: ByteArray, endKey: ByteArray): List<Pair<ByteArray, ByteArray>> {
+        checkActive()
+        val merged = manager.scanRangeAtSnapshot(startKey, endKey, snapshotTimestamp) {
+            db.engine.getRangeWithKeysRaw(startKey, endKey)
+        }
+        overlayWriteBuffer(merged, startKey, endKey)
+        return merged.entries.map { it.key to it.value }
+    }
+
+    /**
+     * Snapshot-isolated prefix scan, merging engine state, MVCC undo history,
+     * and this transaction's uncommitted write buffer.
+     */
+    fun getByPrefixWithKeysRaw(prefix: ByteArray): List<Pair<ByteArray, ByteArray>> {
+        checkActive()
+        val endKey = computePrefixUpperBound(prefix)
+        val merged = manager.scanRangeAtSnapshot(prefix, endKey, snapshotTimestamp) {
+            db.engine.getByPrefixWithKeysRaw(prefix)
+        }
+        overlayWriteBuffer(merged, prefix, endKey)
+        return merged.entries.map { it.key to it.value }
+    }
+
+    private fun overlayWriteBuffer(
+        merged: java.util.TreeMap<ByteArray, ByteArray>,
+        startKey: ByteArray,
+        endKey: ByteArray?
+    ) {
+        val cmp = com.pankaj.koredb.foundation.ByteArrayComparator
+        for ((k, v) in writeBuffer.values) {
+            if (cmp.compare(k, startKey) >= 0 && (endKey == null || cmp.compare(k, endKey) < 0)) {
+                if (v.contentEquals(KoreDB.TOMBSTONE)) {
+                    merged.remove(k)
+                } else {
+                    merged[k] = v
+                }
+            }
+        }
+    }
+
+    private fun computePrefixUpperBound(prefix: ByteArray): ByteArray? {
+        val endKey = prefix.copyOf()
+        var i = endKey.size - 1
+        var carry = true
+        while (i >= 0 && carry) {
+            val v = (endKey[i].toInt() and 0xFF) + 1
+            endKey[i] = v.toByte()
+            carry = v > 255
+            i--
+        }
+        return if (carry) null else endKey
+    }
+
     /**
      * Reads raw bytes for a key. Checks local write buffer first before querying database.
      */
-    private val readCache = mutableMapOf<String, ByteArray?>()
+    private val readCache = ConcurrentHashMap<String, ByteArray>()
 
     fun getRaw(key: ByteArray): ByteArray? {
         val keyStr = String(key, Charsets.ISO_8859_1)
@@ -39,13 +119,18 @@ class MvccTransaction(
             val value = local.second
             return if (value.contentEquals(KoreDB.TOMBSTONE)) null else value
         }
-        if (readCache.containsKey(keyStr)) {
-            return readCache[keyStr]
+        val cached = readCache[keyStr]
+        if (cached != null) {
+            return if (cached === NULL_SENTINEL) null else cached
         }
         readKeys.add(keyStr)
-        val value = db.engine.getRaw(key)
-        readCache[keyStr] = value
+        val value = manager.readAtSnapshot(keyStr, snapshotTimestamp) { db.engine.getRaw(key) }
+        readCache[keyStr] = value ?: NULL_SENTINEL
         return value
+    }
+
+    companion object {
+        private val NULL_SENTINEL = ByteArray(0)
     }
 
     /**
@@ -111,21 +196,29 @@ class MvccTransaction(
         checkActive()
         if (writeBuffer.isEmpty()) {
             isCommitted = true
+            if (txId != -1L) manager.unregisterTransaction(txId)
             return
         }
 
-        synchronized(manager.commitLock) {
-            val modifiedKeys = writeBuffer.keys
-            // 1. Validate Snapshot Isolation (First-Committer-Wins)
-            manager.validateNoConflicts(snapshotTimestamp, modifiedKeys)
+        manager.captureUndoAndCommit(
+            txId = txId,
+            snapshotTimestamp = snapshotTimestamp,
+            writeBuffer = writeBuffer,
+            readEngineRaw = { db.engine.getRaw(it) },
+            writeEngineBatch = { db.engine.writeBatchDirect(it, fromMvccCommit = true) }
+        )
+        db.invalidateCachedDocuments(writeBuffer.keys)
+        isCommitted = true
 
-            // 2. Atomically persist write set directly without coroutine dispatch overhead
-            db.engine.writeBatchDirect(writeBuffer.values)
-
-            // 3. Record commit timestamp
-            manager.recordCommit(modifiedKeys)
-            db.invalidateCachedDocuments(modifiedKeys)
-            isCommitted = true
+        val eventsSnapshot = synchronized(stagedDocEvents) {
+            if (stagedDocEvents.isEmpty()) emptyList()
+            else stagedDocEvents.values.toList().also { stagedDocEvents.clear() }
+        }
+        if (eventsSnapshot.isNotEmpty()) {
+            val byCollection = eventsSnapshot.groupBy { it.collection }
+            for ((col, events) in byCollection) {
+                col.onMvccCommitBatch(events)
+            }
         }
     }
 
@@ -136,7 +229,17 @@ class MvccTransaction(
         checkActive()
         writeBuffer.clear()
         readCache.clear()
+        synchronized(stagedDocEvents) {
+            stagedDocEvents.clear()
+        }
         isAborted = true
+        if (txId != -1L) manager.unregisterTransaction(txId)
+    }
+
+    override fun close() {
+        if (!isCommitted && !isAborted) {
+            rollback()
+        }
     }
 
     private fun checkActive() {

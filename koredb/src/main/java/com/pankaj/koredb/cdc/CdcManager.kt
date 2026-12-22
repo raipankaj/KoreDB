@@ -162,6 +162,51 @@ class CdcManager(
     }
 
     /**
+     * Non-blocking direct-commit variant used by MVCC transaction post-commit hooks.
+     * Writes CDC records directly to the engine without coroutine blocking or re-entering MVCC commit guards.
+     */
+    fun recordMutationsBatchDirect(
+        collection: String,
+        entries: List<Triple<String, MutationOp, ByteArray?>>,
+        timestamp: Long = System.currentTimeMillis()
+    ) {
+        if (!enabled || entries.isEmpty()) return
+
+        val batch = ArrayList<Pair<ByteArray, ByteArray>>(entries.size + 1)
+        val records = ArrayList<MutationRecord>(entries.size)
+        var lastSeq = 0L
+
+        for ((docId, op, payload) in entries) {
+            val seq = sequenceCounter.incrementAndGet()
+            lastSeq = seq
+            val record = MutationRecord(
+                sequence = seq,
+                collection = collection,
+                documentId = docId,
+                operation = op,
+                timestamp = timestamp,
+                payload = payload
+            )
+            records.add(record)
+            val recordBytes = json.encodeToString(MutationRecord.serializer(), record).toByteArray(Charsets.UTF_8)
+            batch.add(makeRecordKey(seq) to recordBytes)
+        }
+
+        batch.add(NEXT_SEQ_KEY to lastSeq.toString().toByteArray(Charsets.UTF_8))
+        engine.writeBatchDirect(batch, fromMvccCommit = true)
+
+        if (listeners.isNotEmpty()) {
+            for (listener in listeners) {
+                for (record in records) {
+                    try {
+                        listener.onMutation(record)
+                    } catch (_: Throwable) {}
+                }
+            }
+        }
+    }
+
+    /**
      * Retrieves all mutations recorded at or after [sinceTimestamp], ordered chronologically.
      *
      * @param sinceTimestamp Epoch millisecond timestamp filter.
