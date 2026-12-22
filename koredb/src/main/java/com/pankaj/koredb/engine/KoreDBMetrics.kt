@@ -29,5 +29,6 @@ data class KoreDBMetrics(
     val activeSSTables: Int,
     val memTableEntries: Int,
     val memTableSizeBytes: Long,
-    val totalDiskUsageBytes: Long
+    val totalDiskUsageBytes: Long,
+    val walSyncCount: Long = 0L
 )

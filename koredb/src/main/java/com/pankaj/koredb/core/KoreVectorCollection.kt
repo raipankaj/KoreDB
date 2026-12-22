@@ -16,7 +16,9 @@ data class VectorCollectionConfig(
     val maxConnections: Int = 16,
     val efConstruction: Int = 200,
     val efSearch: Int = 50,
-    val namespace: String = ""
+    val namespace: String = "",
+    val diskBacked: Boolean = false,
+    val vectorCacheBytes: Long = DiskVectorStore.DEFAULT_CACHE_BYTES
 ) {
     class Builder {
         var dimensions: Int = 0
@@ -26,10 +28,13 @@ data class VectorCollectionConfig(
         var efConstruction: Int = 200
         var efSearch: Int = 50
         var namespace: String = ""
+        var diskBacked: Boolean = false
+        var vectorCacheBytes: Long = DiskVectorStore.DEFAULT_CACHE_BYTES
         
         fun build() = VectorCollectionConfig(
             dimensions, metric, quantization,
-            maxConnections, efConstruction, efSearch, namespace
+            maxConnections, efConstruction, efSearch, namespace,
+            diskBacked, vectorCacheBytes
         )
     }
 }
@@ -73,18 +78,41 @@ class KoreVectorCollection(
     private val config: VectorCollectionConfig = VectorCollectionConfig()
 ) : Closeable {
     val metric: DistanceMetric get() = config.metric
+    val dimensions: Int get() = config.dimensions
 
     private val quantizer = if (config.quantization && config.dimensions > 0) {
         ScalarQuantizer(config.dimensions)
     } else null
 
+    private val diskVectorStore: DiskVectorStore? = if (config.diskBacked) {
+        val storeFile = java.io.File(
+            db.directory,
+            if (config.namespace.isEmpty()) "vecstore_${name}.bin"
+            else "vecstore_${config.namespace}_${name}.bin"
+        )
+        DiskVectorStore(storeFile, config.dimensions, config.vectorCacheBytes)
+    } else null
+
     private val hnsw = HNSWIndex(
+        dimensions = config.dimensions,
         maxNeighbors = config.maxConnections,
         efConstruction = config.efConstruction,
         efSearch = config.efSearch,
         metric = config.metric,
-        quantizer = quantizer
+        quantizer = quantizer,
+        diskVectorStore = diskVectorStore
     )
+
+    val diskVectorCacheBytes: Long
+        get() = hnsw.diskVectorCacheBytes
+
+    internal fun trimVectorCache(aggressive: Boolean) {
+        if (aggressive) {
+            hnsw.clearDiskVectorCache()
+        } else {
+            hnsw.trimDiskVectorCache(0.5f)
+        }
+    }
 
     // Multi-vector: separate HNSW index per vector field
     private val fieldIndices = java.util.concurrent.ConcurrentHashMap<String, HNSWIndex>()
@@ -599,6 +627,7 @@ class KoreVectorCollection(
         workerChannels.forEach { it.close() }
         indexingScope.cancel()
         mmapHnsw?.close()
+        diskVectorStore?.close()
     }
 
     // ========================================================================
@@ -619,13 +648,21 @@ class KoreVectorCollection(
 
     private suspend fun hydrateFromDisk(rawKeys: List<ByteArray>) = withContext(Dispatchers.IO) {
         if (indexFile.exists()) {
-            try {
-                mmapHnsw = MmapHNSWIndex(indexFile)
-            } catch (e: Exception) {
+            if (config.diskBacked) {
                 try {
                     hnsw.loadFromDisk(indexFile)
-                } catch (ex: Exception) {
+                } catch (_: Exception) {
                     indexFile.delete()
+                }
+            } else {
+                try {
+                    mmapHnsw = MmapHNSWIndex(indexFile)
+                } catch (e: Exception) {
+                    try {
+                        hnsw.loadFromDisk(indexFile)
+                    } catch (ex: Exception) {
+                        indexFile.delete()
+                    }
                 }
             }
         }

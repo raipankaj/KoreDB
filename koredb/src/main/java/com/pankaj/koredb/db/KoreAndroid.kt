@@ -80,6 +80,11 @@ object KoreAndroid {
         private var schemaVersion: Int = 1
         private var onMigrate: ((KoreDatabase, Int, Int) -> Unit)? = null
         private var enableMemoryTrimCallbacks: Boolean = true
+        private var durabilityPolicy: com.pankaj.koredb.engine.DurabilityPolicy = com.pankaj.koredb.engine.DurabilityPolicy.OsBuffered
+        private var blockCacheSizeBytes: Long = com.pankaj.koredb.foundation.BlockCache.DEFAULT_CACHE_SIZE_BYTES
+        private var maxDocumentCacheBytes: Long = com.pankaj.koredb.core.DocumentCache.DEFAULT_MAX_BYTES
+        private var compactionFilter: com.pankaj.koredb.engine.CompactionFilter? = null
+        private var ioMode: com.pankaj.koredb.foundation.SSTableIoMode = com.pankaj.koredb.foundation.SSTableIoMode.AUTO
 
         enum class StorageLocation {
             DATABASE_DIR,
@@ -97,6 +102,26 @@ object KoreAndroid {
 
         fun withCompression(codec: CompressionCodec) = apply {
             this.compressionCodec = codec
+        }
+
+        fun withDurability(policy: com.pankaj.koredb.engine.DurabilityPolicy) = apply {
+            this.durabilityPolicy = policy
+        }
+
+        fun blockCacheSizeMb(mb: Long) = apply {
+            this.blockCacheSizeBytes = mb * 1024L * 1024L
+        }
+
+        fun maxDocumentCacheMb(mb: Long) = apply {
+            this.maxDocumentCacheBytes = mb * 1024L * 1024L
+        }
+
+        fun withCompactionFilter(filter: com.pankaj.koredb.engine.CompactionFilter?) = apply {
+            this.compactionFilter = filter
+        }
+
+        fun withIoMode(mode: com.pankaj.koredb.foundation.SSTableIoMode) = apply {
+            this.ioMode = mode
         }
 
         fun schemaVersion(version: Int, onMigrate: (db: KoreDatabase, oldVersion: Int, newVersion: Int) -> Unit) = apply {
@@ -138,6 +163,11 @@ object KoreAndroid {
                 compressionCodec = compressionCodec,
                 targetSchemaVersion = schemaVersion,
                 minFreeSpaceBytes = minFreeSpaceBytes,
+                durabilityPolicy = durabilityPolicy,
+                blockCacheSizeBytes = blockCacheSizeBytes,
+                maxDocumentCacheBytes = maxDocumentCacheBytes,
+                initialCompactionFilter = compactionFilter,
+                ioMode = ioMode,
                 onMigrate = onMigrate
             )
 
@@ -150,9 +180,12 @@ object KoreAndroid {
                             when (level) {
                                 android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
                                 android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
-                                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
-                                android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
-                                    db.engine.blockCache.clear()
+                                android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
+                                    db.trimMemory(aggressive = true)
+                                }
+                                android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+                                android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                                    db.trimMemory(aggressive = false)
                                 }
                                 android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
                                     try {
@@ -166,7 +199,7 @@ object KoreAndroid {
 
                         @Deprecated("Deprecated in Java", ReplaceWith("onTrimMemory(TRIM_MEMORY_COMPLETE)"))
                         override fun onLowMemory() {
-                            db.engine.blockCache.clear()
+                            db.trimMemory(aggressive = true)
                         }
                     }
                     appCtx.registerComponentCallbacks(callbacks)

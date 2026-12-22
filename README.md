@@ -110,7 +110,7 @@ Explore the comprehensive documentation portal in the [`docs/`](docs/index.md) f
 
 ```kotlin
 dependencies {
-    implementation("io.github.raipankaj:koredb:0.2.1")
+    implementation("io.github.raipankaj:koredb:0.3.0")
 }
 ```
 
@@ -136,7 +136,17 @@ class MyApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        database = KoreAndroid.create(this, "my_notes_db")
+        database = KoreAndroid.builder(this, "my_notes_db")
+            .withDurability(DurabilityPolicy.PeriodicSync(intervalMs = 100L)) // or SyncAlways / OsBuffered
+            .withIoMode(SSTableIoMode.AUTO) // AUTO, MMAP, or reflection-free FILE_CHANNEL
+            .blockCacheSizeMb(16)
+            .maxDocumentCacheMb(8)
+            .build()
+
+        // Optional live loopback inspector for debug builds (adb forward tcp:8787 tcp:8787)
+        if (BuildConfig.DEBUG) {
+            database.startInspector(port = 8787, readOnly = false)
+        }
     }
 }
 ```
@@ -735,7 +745,13 @@ users.importFromCsv(
 
 ---
 
-## ✅ Enterprise-Grade Reliability
+### 🔄 Full MVCC Snapshot Isolation, Reporting & Joins
+- **True Point-in-Time MVCC:** Both point lookups (`getById`) and range/prefix/query scans (`getByIdRange`, `getByIdPrefix`, `getAll`, `count`, `query`) execute under snapshot isolation with bounded undo/commit history GC, `AutoCloseable` rollback safety, `db.transactionWithRetry(...)`, and automatic post-commit sync to reactive `Flow`s, BM25 `FtsIndex`, and `CdcManager`.
+- **Streaming Reporting & Cross-Collection Joins:** Single-pass `groupBy` / `having`, `countDistinct`, `stdDev`, `median`, `percentile`, multi-key sorting with bounded Top-K heaps, `topNPerGroupBy`, `bucketByTime` (`runningSum`, `movingAverage`, `delta`), and adaptive `db.join(...)` (`onRightId`, `onRightIndex`, and hash join `on`).
+- **Disk-Backed Mutable Vectors:** Enable `diskBacked = true` and `vectorCacheBytes` in `vectorCollection { ... }` to keep raw FP32 vectors off-heap in a positional `FileChannel` `DiskVectorStore` with LRU caching and prefix-only reads.
+- **Reflection-Free SSTable Fallback:** `SSTableIoMode.FILE_CHANNEL` avoids `MappedByteBuffer` and hidden cleaner reflection completely; `SSTableIoMode.AUTO` falls back automatically if explicit unmapping is unavailable.
+
+### 🛡️ Enterprise-Grade Reliability
 
 KoreDB is rigorously tested to ensure stability, data integrity, and performance under extreme conditions:
 

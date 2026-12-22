@@ -33,7 +33,8 @@ class HNSWIndex(
     val efConstruction: Int = 200,
     var efSearch: Int = 50,
     private val quantizer: ScalarQuantizer? = null,
-    maxNeighbors: Int = m
+    maxNeighbors: Int = m,
+    private val diskVectorStore: DiskVectorStore? = null
 ) {
     val maxNeighbors: Int = if (maxNeighbors != 16) maxNeighbors else m
 
@@ -65,9 +66,33 @@ class HNSWIndex(
         val magnitude: Float,
         val nodeLevel: Int,
         @Volatile var quantizedVector: ByteArray? = null,
-        val magnitude64: Float = vector?.let { com.pankaj.koredb.core.SimdVectorMath.getMagnitude16(it, minOf(64, it.size)) } ?: 0f
+        val magnitude64: Float = vector?.let { com.pankaj.koredb.core.SimdVectorMath.getMagnitude16(it, minOf(64, it.size)) } ?: 0f,
+        @Volatile var diskSlot: Int = -1
     ) {
         val neighbors = Array(nodeLevel + 1) { ConcurrentHashMap.newKeySet<String>() }
+    }
+
+    private fun resolveVector(node: HNSWNode): FloatArray? {
+        node.vector?.let { return it }
+        val slot = node.diskSlot
+        return if (slot >= 0) diskVectorStore?.get(slot) else null
+    }
+
+    private fun resolveVectorPrefix(node: HNSWNode, prefixDims: Int): FloatArray? {
+        node.vector?.let { return it }
+        val slot = node.diskSlot
+        return if (slot >= 0) diskVectorStore?.getPrefix(slot, prefixDims) else null
+    }
+
+    val diskVectorCacheBytes: Long
+        get() = diskVectorStore?.cacheSizeBytes ?: 0L
+
+    fun clearDiskVectorCache() {
+        diskVectorStore?.clearCache()
+    }
+
+    fun trimDiskVectorCache(fraction: Float) {
+        diskVectorStore?.trimCache(fraction)
     }
 
     private fun trainQuantizerIfNeeded(newVector: FloatArray) {
@@ -121,9 +146,12 @@ class HNSWIndex(
         trainQuantizerIfNeeded(vector)
 
         val level = randomLevel()
-        val quantized = if (quantizer != null && quantizer.isTrained()) quantizer.quantize(vector) else null
-        val storedVector = if (quantizer != null && quantizer.isTrained()) null else vector
-        val newNode = HNSWNode(id, storedVector, magnitude, level, quantized)
+        val isQuantized = quantizer != null && quantizer.isTrained()
+        val quantized = if (isQuantized) quantizer!!.quantize(vector) else null
+        val diskSlot = if (!isQuantized && diskVectorStore != null) diskVectorStore.put(vector) else -1
+        val storedVector = if (isQuantized || diskSlot >= 0) null else vector
+        val mag64 = com.pankaj.koredb.core.SimdVectorMath.getMagnitude16(vector, minOf(64, vector.size))
+        val newNode = HNSWNode(id, storedVector, magnitude, level, quantized, mag64, diskSlot)
         val oldNode = nodes.put(id, newNode)
 
         val startNode = entryNode.get()
@@ -186,7 +214,7 @@ class HNSWIndex(
 
             val candidates = searchLayer(vector, magnitude, currNode, efConstruction, l, VectorFilter.EMPTY)
                 .filter { it.first != id }
-            val neighborsToConnect = selectNeighborsHeuristic(vector, magnitude, candidates, maxNeighbors)
+            val neighborsToConnect = selectNeighborsHeuristic(candidates, maxNeighbors)
 
             for (candidate in neighborsToConnect) {
                 if (candidate.first == id) continue
@@ -263,7 +291,7 @@ class HNSWIndex(
     ): List<Pair<String, Float>> {
         val startNode = entryNode.get() ?: return emptyList()
         val firstNode = nodes.values.firstOrNull()
-        val indexDim = firstNode?.vector?.size ?: firstNode?.quantizedVector?.size ?: 0
+        val indexDim = firstNode?.vector?.size ?: firstNode?.quantizedVector?.size ?: diskVectorStore?.dimensions ?: 0
         if (indexDim > 0 && query.size != indexDim) {
             return emptyList()
         }
@@ -337,7 +365,7 @@ class HNSWIndex(
         if (limit <= 0) return emptyList()
         val startNode = entryNode.get() ?: return emptyList()
         val firstNode = nodes.values.firstOrNull()
-        val indexDim = firstNode?.vector?.size ?: firstNode?.quantizedVector?.size ?: 0
+        val indexDim = firstNode?.vector?.size ?: firstNode?.quantizedVector?.size ?: diskVectorStore?.dimensions ?: 0
         if (indexDim > 0 && query.size != indexDim) {
             return emptyList()
         }
@@ -589,7 +617,7 @@ class HNSWIndex(
     }
 
     private fun distancePrefix(v: FloatArray, node: HNSWNode, prefixDims: Int): Float {
-        val rawVec = node.vector
+        val rawVec = resolveVectorPrefix(node, prefixDims)
         if (rawVec != null) {
             return metric.computePrefix(v, rawVec, prefixDims)
         }
@@ -602,7 +630,7 @@ class HNSWIndex(
     }
 
     private fun computePrefixFast(query: FloatArray, queryMag64: Float, node: HNSWNode, prefixDims: Int): Float {
-        val rawVec = node.vector
+        val rawVec = resolveVectorPrefix(node, prefixDims)
         if (rawVec != null) {
             return if (metric == DistanceMetric.COSINE && prefixDims == 64 && node.magnitude64 > 0f && queryMag64 > 0f) {
                 val dot = com.pankaj.koredb.core.SimdVectorMath.dotProduct16(query, rawVec, prefixDims)
@@ -619,13 +647,14 @@ class HNSWIndex(
      * Produces better graph quality than simple closest-N selection.
      */
     private fun selectNeighborsHeuristic(
-        query: FloatArray, queryMag: Float,
         candidates: List<Pair<String, Float>>,
-        maxCount: Int
+        maxCount: Int,
+        keepPrunedConnections: Boolean = true
     ): List<Pair<String, Float>> {
         if (candidates.size <= maxCount) return candidates
 
-        val selected = mutableListOf<Pair<String, Float>>()
+        val selected = ArrayList<Pair<String, Float>>(maxCount)
+        val discarded = if (keepPrunedConnections) ArrayList<Pair<String, Float>>() else null
         val remaining = candidates.sortedByDescending { it.second }.toMutableList()
 
         while (selected.size < maxCount && remaining.isNotEmpty()) {
@@ -633,10 +662,27 @@ class HNSWIndex(
             selected.add(best)
 
             val bestNode = nodes[best.first] ?: continue
-            remaining.removeAll { candidate ->
-                val candidateNode = nodes[candidate.first] ?: return@removeAll true
+            val iter = remaining.iterator()
+            while (iter.hasNext()) {
+                val candidate = iter.next()
+                val candidateNode = nodes[candidate.first]
+                if (candidateNode == null) {
+                    iter.remove()
+                    continue
+                }
                 val distToSelected = distanceBetweenNodes(bestNode, candidateNode)
-                distToSelected > candidate.second
+                if (distToSelected > candidate.second) {
+                    iter.remove()
+                    discarded?.add(candidate)
+                }
+            }
+        }
+
+        if (keepPrunedConnections && selected.size < maxCount && discarded != null && discarded.isNotEmpty()) {
+            discarded.sortByDescending { it.second }
+            for (c in discarded) {
+                if (selected.size >= maxCount) break
+                selected.add(c)
             }
         }
 
@@ -651,18 +697,21 @@ class HNSWIndex(
 
     private fun pruneConnections(node: HNSWNode, level: Int) {
         if (level > node.nodeLevel) return
+        val limit = if (level == 0) maxNeighbors * 2 else maxNeighbors
         val connections = node.neighbors[level]
-        if (connections.size <= maxNeighbors) return
+        if (connections.size <= limit) return
 
         synchronized(node) {
-            if (connections.size <= maxNeighbors) return
-            val sorted = connections.mapNotNull { id ->
+            if (connections.size <= limit) return
+            val candidates = connections.mapNotNull { id ->
                 if (id in tombstones) return@mapNotNull null
                 val neighbor = nodes[id] ?: return@mapNotNull null
                 id to distanceBetweenNodes(node, neighbor)
-            }.sortedByDescending { it.second }
+            }
 
-            val toKeep = sorted.take(maxNeighbors).map { it.first }.toSet()
+            val toKeep = selectNeighborsHeuristic(candidates, limit, keepPrunedConnections = true)
+                .map { it.first }
+                .toSet()
             val toRemove = connections.filter { it !in toKeep }
             for (id in toRemove) {
                 connections.remove(id)
@@ -672,7 +721,7 @@ class HNSWIndex(
 
     private fun distance(v: FloatArray, mag: Float, node: HNSWNode): Float {
         // Read vector BEFORE quantizedVector to match write order in trainQuantizerIfNeeded
-        val rawVec = node.vector
+        val rawVec = resolveVector(node)
         val qVec = node.quantizedVector
         val quant = quantizer
         return if (qVec != null && quant != null) {
@@ -686,8 +735,8 @@ class HNSWIndex(
     }
 
     private fun distanceBetweenNodes(n1: HNSWNode, n2: HNSWNode): Float {
-        val v1 = n1.vector
-        val v2 = n2.vector
+        val v1 = resolveVector(n1)
+        val v2 = resolveVector(n2)
         val q1 = n1.quantizedVector
         val q2 = n2.quantizedVector
         val quant = quantizer
@@ -830,7 +879,7 @@ class HNSWIndex(
                 offsets[i] = countingOut.bytesWritten
 
                 out.writeUTF(node.id)
-                val vector = node.vector ?: quantizer?.dequantize(node.quantizedVector!!) ?: FloatArray(0)
+                val vector = resolveVector(node) ?: quantizer?.dequantize(node.quantizedVector!!) ?: FloatArray(0)
                 out.writeFloat(node.magnitude)
                 out.writeInt(node.nodeLevel)
                 out.writeInt(vector.size)
@@ -1003,9 +1052,12 @@ class HNSWIndex(
                 val vecSize = input.readInt()
                 val vector = FloatArray(vecSize) { input.readFloat() }
 
-                val quantized = quantizer?.quantize(vector)
-                val storedVector = if (quantizer != null && quantizer.isTrained()) null else vector
-                val node = HNSWNode(id, storedVector, magnitude, level, quantized)
+                val isQuantized = quantizer != null && quantizer.isTrained()
+                val quantized = if (isQuantized) quantizer!!.quantize(vector) else null
+                val diskSlot = if (!isQuantized && diskVectorStore != null) diskVectorStore.put(vector) else -1
+                val storedVector = if (isQuantized || diskSlot >= 0) null else vector
+                val mag64 = com.pankaj.koredb.core.SimdVectorMath.getMagnitude16(vector, minOf(64, vector.size))
+                val node = HNSWNode(id, storedVector, magnitude, level, quantized, mag64, diskSlot)
 
                 for (l in 0..level) {
                     val neighborCount = input.readInt()

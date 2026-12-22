@@ -65,7 +65,11 @@ class KoreDB(
     val directory: File,
     val crypto: com.pankaj.koredb.crypto.KoreCrypto? = null,
     val compressionCodec: com.pankaj.koredb.compression.CompressionCodec = com.pankaj.koredb.compression.Lz4CompressionCodec(),
-    val minFreeSpaceBytes: Long = 10 * 1024 * 1024L
+    val minFreeSpaceBytes: Long = 10 * 1024 * 1024L,
+    val durabilityPolicy: DurabilityPolicy = DurabilityPolicy.OsBuffered,
+    blockCacheSizeBytes: Long = com.pankaj.koredb.foundation.BlockCache.DEFAULT_CACHE_SIZE_BYTES,
+    @Volatile var compactionFilter: CompactionFilter? = null,
+    val ioMode: com.pankaj.koredb.foundation.SSTableIoMode = com.pankaj.koredb.foundation.SSTableIoMode.AUTO
 ) {
 
     private val logger = KoreLogger.getLogger("KoreDB")
@@ -91,6 +95,13 @@ class KoreDB(
     private val readCounter = AtomicLong(0)
     private val writeCounter = AtomicLong(0)
     private val compactionCounter = AtomicLong(0)
+    private val walSyncCounter = AtomicLong(0)
+
+    @Volatile
+    private var lastFreeSpaceCheckMs: Long = 0L
+
+    internal var onBeforeWriteDirect: ((List<Pair<ByteArray, ByteArray>>) -> Unit)? = null
+    internal var onExternalWriteGuard: ((List<Pair<ByteArray, ByteArray>>, () -> Unit) -> Unit)? = null
 
     private class WriteRequest(
         val batch: List<Pair<ByteArray, ByteArray>>,
@@ -132,7 +143,7 @@ class KoreDB(
         sstSnapshot = SSTableSnapshot(allList, l0, upper)
     }
 
-    val blockCache = com.pankaj.koredb.foundation.BlockCache()
+    val blockCache = com.pankaj.koredb.foundation.BlockCache(blockCacheSizeBytes)
 
     @Volatile
     internal var isCompacting = false
@@ -156,6 +167,25 @@ class KoreDB(
 
         walFile = File(directory, "kore.wal")
         loadStorageState()
+
+        if (durabilityPolicy is DurabilityPolicy.PeriodicSync) {
+            val intervalMs = durabilityPolicy.intervalMs
+            backgroundScope.launch {
+                var lastSyncedWrites = writeCounter.get()
+                while (true) {
+                    delay(intervalMs)
+                    val currentWrites = writeCounter.get()
+                    if (currentWrites != lastSyncedWrites) {
+                        try {
+                            flushHardware()
+                            lastSyncedWrites = currentWrites
+                        } catch (e: Exception) {
+                            logger.warn("Periodic WAL sync failed: ${e.message}")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -225,7 +255,7 @@ class KoreDB(
         sortedSstFiles.forEach { file ->
             if (file.exists()) {
                 try {
-                    val reader = SSTableReader(file, blockCache)
+                    val reader = SSTableReader(file, blockCache, ioMode)
                     reader.level = levelsMap[file.name] ?: 0
                     sstReaders.add(reader)
                 } catch (e: Exception) {
@@ -313,10 +343,12 @@ class KoreDB(
      * @param batch A list of key-value pairs to persist.
      * @param urgent If true, forces an immediate hardware-level sync of the WAL.
      */
-    suspend fun writeBatchRaw(batch: List<Pair<ByteArray, ByteArray>>, urgent: Boolean = false) {
-        if (batch.isEmpty()) return
-
-        if (minFreeSpaceBytes > 0) {
+    private fun checkFreeSpace(batchSize: Int) {
+        if (minFreeSpaceBytes <= 0) return
+        val now = System.currentTimeMillis()
+        val lastCheck = lastFreeSpaceCheckMs
+        if (lastCheck == 0L || batchSize > 100 || now - lastCheck >= 100L) {
+            lastFreeSpaceCheckMs = now
             val usable = directory.usableSpace
             if (usable in 1 until minFreeSpaceBytes) {
                 throw DiskSpaceExhaustedException(
@@ -326,6 +358,12 @@ class KoreDB(
                 )
             }
         }
+    }
+
+    suspend fun writeBatchRaw(batch: List<Pair<ByteArray, ByteArray>>, urgent: Boolean = false) {
+        if (batch.isEmpty()) return
+
+        checkFreeSpace(batch.size)
 
         val finalBatch = if (crypto != null) {
             batch.map { (key, value) ->
@@ -388,38 +426,60 @@ class KoreDB(
 
     private val writeDirectLock = Object()
 
-    internal fun writeBatchDirectInternal(batch: List<Pair<ByteArray, ByteArray>>, urgent: Boolean = false) {
-        synchronized(writeDirectLock) {
-            while (immutableMemTable != null && memTable.sizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD_BYTES) {
-                try {
-                    (writeDirectLock as java.lang.Object).wait(50)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    break
+    internal fun writeBatchDirectInternal(
+        batch: List<Pair<ByteArray, ByteArray>>,
+        urgent: Boolean = false,
+        fromMvccCommit: Boolean = false
+    ) {
+        val executeWrite = {
+            synchronized(writeDirectLock) {
+                while (immutableMemTable != null && memTable.sizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD_BYTES) {
+                    try {
+                        (writeDirectLock as java.lang.Object).wait(50)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
                 }
-            }
-            wal.appendBatch(batch)
-            memTable.putAll(batch)
-            writeCounter.addAndGet(batch.size.toLong())
-            if (urgent) {
-                wal.flush()
-            }
-            if (memTable.sizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD_BYTES) {
-                synchronized(sstReaders) {
-                    if (immutableMemTable == null && memTable.sizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD_BYTES) {
-                        triggerBackgroundFlush()
+                wal.appendBatch(batch)
+                memTable.putAll(batch)
+                writeCounter.addAndGet(batch.size.toLong())
+                if (urgent || durabilityPolicy is DurabilityPolicy.SyncAlways) {
+                    wal.flush()
+                    walSyncCounter.incrementAndGet()
+                }
+                if (memTable.sizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD_BYTES) {
+                    synchronized(sstReaders) {
+                        if (immutableMemTable == null && memTable.sizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD_BYTES) {
+                            triggerBackgroundFlush()
+                        }
                     }
                 }
             }
         }
+
+        if (!fromMvccCommit) {
+            val guard = onExternalWriteGuard
+            if (guard != null) {
+                guard(batch, executeWrite)
+                return
+            }
+            onBeforeWriteDirect?.invoke(batch)
+        }
+        executeWrite()
     }
 
     /**
      * Directly persists a batch of mutations to WAL and MemTable synchronously without coroutine queueing.
      * Ideal for single-threaded transaction commits and ultra-low-latency operations.
      */
-    fun writeBatchDirect(batch: Collection<Pair<ByteArray, ByteArray>>, urgent: Boolean = false) {
+    fun writeBatchDirect(
+        batch: Collection<Pair<ByteArray, ByteArray>>,
+        urgent: Boolean = false,
+        fromMvccCommit: Boolean = false
+    ) {
         if (batch.isEmpty()) return
+        checkFreeSpace(batch.size)
         val finalBatch = if (crypto != null) {
             batch.map { (key, value) ->
                 if (value.isNotEmpty() && value !== TOMBSTONE) {
@@ -431,7 +491,7 @@ class KoreDB(
         } else {
             if (batch is List<Pair<ByteArray, ByteArray>>) batch else batch.toList()
         }
-        writeBatchDirectInternal(finalBatch, urgent)
+        writeBatchDirectInternal(finalBatch, urgent, fromMvccCommit)
     }
 
     private suspend fun processGroupCommits() {
@@ -624,7 +684,7 @@ class KoreDB(
                 val sstFile = File(directory, "segment_${sstFileCounter.getAndIncrement()}.sst")
                 SSTable.writeFromMemTable(oldMemTable, sstFile, compressionCodec)
 
-                val newReader = SSTableReader(sstFile, blockCache)
+                val newReader = SSTableReader(sstFile, blockCache, ioMode)
                 newReader.level = 0
                 synchronized(sstReaders) {
                     sstReaders.add(newReader)
@@ -677,7 +737,7 @@ class KoreDB(
                 val sstFile = File(directory, "segment_${sstFileCounter.getAndIncrement()}.sst")
                 SSTable.writeFromMemTable(oldMemTable, sstFile, compressionCodec)
                 
-                val newReader = SSTableReader(sstFile, blockCache)
+                val newReader = SSTableReader(sstFile, blockCache, ioMode)
                 newReader.level = 0
                 synchronized(sstReaders) {
                     sstReaders.add(newReader)
@@ -762,7 +822,8 @@ class KoreDB(
                     outputFile = compactedFile,
                     truthOracle = ::compactionTruthOracle,
                     compressionCodec = compressionCodec,
-                    dropTombstones = !hasDeeperLevels
+                    dropTombstones = !hasDeeperLevels,
+                    compactionFilter = this.compactionFilter
                 )
 
                 // Ensure written to disk
@@ -770,7 +831,7 @@ class KoreDB(
                     raf.channel.force(true)
                 }
 
-                val newL1Reader = SSTableReader(compactedFile, blockCache)
+                val newL1Reader = SSTableReader(compactedFile, blockCache, ioMode)
                 newL1Reader.level = 1
 
                 synchronized(sstReaders) {
@@ -819,14 +880,15 @@ class KoreDB(
                 outputFile = compactedFile,
                 truthOracle = ::compactionTruthOracle,
                 compressionCodec = compressionCodec,
-                dropTombstones = !hasL3
+                dropTombstones = !hasL3,
+                compactionFilter = this.compactionFilter
             )
 
             java.io.RandomAccessFile(compactedFile, "rw").use { raf ->
                 raf.channel.force(true)
             }
 
-            val newL2Reader = SSTableReader(compactedFile, blockCache)
+            val newL2Reader = SSTableReader(compactedFile, blockCache, ioMode)
             newL2Reader.level = 2
 
             synchronized(sstReaders) {
@@ -861,14 +923,15 @@ class KoreDB(
                     outputFile = compactedFileL3,
                     truthOracle = ::compactionTruthOracle,
                     compressionCodec = compressionCodec,
-                    dropTombstones = true
+                    dropTombstones = true,
+                    compactionFilter = this.compactionFilter
                 )
 
                 java.io.RandomAccessFile(compactedFileL3, "rw").use { raf ->
                     raf.channel.force(true)
                 }
 
-                val newL3Reader = SSTableReader(compactedFileL3, blockCache)
+                val newL3Reader = SSTableReader(compactedFileL3, blockCache, ioMode)
                 newL3Reader.level = 3
 
                 synchronized(sstReaders) {
@@ -1204,9 +1267,16 @@ class KoreDB(
     }
 
     /**
-     * Returns all key-value pairs whose keys match the specified prefix.
+     * Returns key-value pairs whose keys match the specified prefix, supporting early-terminating
+     * [limit] and [offset] pagination (skipped entries avoid decryption overhead).
      */
-    fun getByPrefixWithKeysRaw(prefix: ByteArray): List<Pair<ByteArray, ByteArray>> {
+    fun getByPrefixWithKeysRaw(
+        prefix: ByteArray,
+        limit: Int? = null,
+        offset: Int = 0
+    ): List<Pair<ByteArray, ByteArray>> {
+        if (limit != null && limit <= 0) return emptyList()
+        val safeOffset = maxOf(0, offset)
         val endKey = prefix.copyOf()
         var i = endKey.size - 1
         var carry = true
@@ -1238,9 +1308,9 @@ class KoreDB(
                     }
                     retainedReaders.add(reader)
 
-                    val offset = reader.findBlockStartOffset(prefix)
+                    val offsetPos = reader.findBlockStartOffset(prefix)
                     val priority = (10 - reader.level) * 1000000 + idx
-                    val it = SSTableIterator(reader, priority = priority, startOffset = offset, startKey = prefix, endKey = actualEndKey)
+                    val it = SSTableIterator(reader, priority = priority, startOffset = offsetPos, startKey = prefix, endKey = actualEndKey)
                     if (it.currentKey != null && it.currentKey!!.startsWith(prefix)) {
                         iterators.add(it)
                     }
@@ -1264,6 +1334,7 @@ class KoreDB(
 
                 val results = mutableListOf<Pair<ByteArray, ByteArray>>()
                 var lastKey: ByteArray? = null
+                var skipped = 0
 
                 while (iterators.isNotEmpty()) {
                     val top = iterators.poll()!!
@@ -1276,8 +1347,13 @@ class KoreDB(
                     if (lastKey == null || ByteArrayComparator.compare(key, lastKey) != 0) {
                         val value = top.value() ?: KoreDB.TOMBSTONE
                         if (value.isNotEmpty()) {
-                            val plainValue = if (crypto != null) crypto.decrypt(value, aad = key) else value
-                            results.add(Pair(key, plainValue))
+                            if (skipped < safeOffset) {
+                                skipped++
+                            } else {
+                                val plainValue = if (crypto != null) crypto.decrypt(value, aad = key) else value
+                                results.add(Pair(key, plainValue))
+                                if (limit != null && results.size >= limit) break
+                            }
                         }
                         lastKey = key
                     }
@@ -1303,10 +1379,12 @@ class KoreDB(
     }
 
     /**
-     * Returns all keys that match the specified prefix.
+     * Returns keys matching the specified prefix, supporting early-terminating [limit] and [offset].
      */
-    fun getKeysByPrefixRaw(prefix: ByteArray, limit: Int? = null): List<ByteArray> {
+    fun getKeysByPrefixRaw(prefix: ByteArray, limit: Int? = null, offset: Int = 0): List<ByteArray> {
         readCounter.incrementAndGet()
+        if (limit != null && limit <= 0) return emptyList()
+        val safeOffset = maxOf(0, offset)
         val endKey = prefix.copyOf()
         var i = endKey.size - 1
         var carry = true
@@ -1325,13 +1403,18 @@ class KoreDB(
 
             if (readersSnapshot.isEmpty() && imm == null) {
                 val results = mutableListOf<ByteArray>()
+                var skipped = 0
                 for (entry in memTable.getTailEntries(prefix)) {
                     val key = entry.key
                     if (!key.startsWith(prefix)) break
                     val value = entry.value
                     if (value.isNotEmpty()) {
-                        results.add(key)
-                        if (limit != null && results.size >= limit) break
+                        if (skipped < safeOffset) {
+                            skipped++
+                        } else {
+                            results.add(key)
+                            if (limit != null && results.size >= limit) break
+                        }
                     }
                 }
                 return results
@@ -1354,9 +1437,9 @@ class KoreDB(
                     }
                     retainedReaders.add(reader)
 
-                    val offset = reader.findBlockStartOffset(prefix)
+                    val offsetPos = reader.findBlockStartOffset(prefix)
                     val priority = (10 - reader.level) * 1000000 + idx
-                    val it = SSTableIterator(reader, priority = priority, startOffset = offset, startKey = prefix, endKey = actualEndKey)
+                    val it = SSTableIterator(reader, priority = priority, startOffset = offsetPos, startKey = prefix, endKey = actualEndKey)
                     if (it.currentKey != null && it.currentKey!!.startsWith(prefix)) {
                         iterators.add(it)
                     }
@@ -1380,6 +1463,7 @@ class KoreDB(
 
                 val results = mutableListOf<ByteArray>()
                 var lastKey: ByteArray? = null
+                var skipped = 0
 
                 while (iterators.isNotEmpty()) {
                     val top = iterators.poll()!!
@@ -1390,8 +1474,12 @@ class KoreDB(
                     if (lastKey == null || ByteArrayComparator.compare(key, lastKey) != 0) {
                         val value = top.value() ?: KoreDB.TOMBSTONE
                         if (value.isNotEmpty()) {
-                            results.add(key)
-                            if (limit != null && results.size >= limit) break
+                            if (skipped < safeOffset) {
+                                skipped++
+                            } else {
+                                results.add(key)
+                                if (limit != null && results.size >= limit) break
+                            }
                         }
                         lastKey = key
                     }
@@ -1507,6 +1595,7 @@ class KoreDB(
     fun flushHardware() {
         synchronized(writeDirectLock) {
             wal.flush()
+            walSyncCounter.incrementAndGet()
         }
     }
 
@@ -1588,7 +1677,8 @@ class KoreDB(
             activeSSTables = sstCount,
             memTableEntries = memTable.size(),
             memTableSizeBytes = memTable.sizeInBytes().toLong(),
-            totalDiskUsageBytes = diskUsage
+            totalDiskUsageBytes = diskUsage,
+            walSyncCount = walSyncCounter.get()
         )
     }
 
@@ -1643,7 +1733,7 @@ class KoreDB(
 
             val metadata = BackupMetadata(
                 timestamp = System.currentTimeMillis(),
-                version = "0.1.3",
+                version = "0.3.0",
                 sstableFiles = sstableNames,
                 fileChecksums = checksumMap,
                 totalSizeBytes = totalSize

@@ -38,7 +38,9 @@ import java.util.LinkedHashMap
 class KoreCollection<T>(
     val name: String,
     private val db: KoreDB,
-    val serializer: KoreSerializer<T>
+    val serializer: KoreSerializer<T>,
+    maxDocumentCacheBytes: Long = DocumentCache.DEFAULT_MAX_BYTES,
+    maxDocumentCacheEntries: Int = DocumentCache.DEFAULT_MAX_ENTRIES
 ) {
     private val updates = MutableSharedFlow<String>(extraBufferCapacity = 100)
     internal val internalUpdates: kotlinx.coroutines.flow.SharedFlow<String> get() = updates
@@ -47,31 +49,37 @@ class KoreCollection<T>(
     private val searchableExtractors = java.util.concurrent.CopyOnWriteArrayList<(T) -> String>()
     val ftsIndex: com.pankaj.koredb.fts.FtsIndex = com.pankaj.koredb.fts.FtsIndex(name, db)
 
-    // Object Cache to bypass JSON deserialization for frequent queries
-    // Size increased to 65536 to handle large prefix/range bulk reads smoothly without thrashing
-    private val documentCache = object : LinkedHashMap<String, T>(8192, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, T>): Boolean {
-            return size > 65536
-        }
-    }
+    // Byte-weighted, count-bounded LRU Object Cache to bypass deserialization for frequent queries
+    private val documentCache = DocumentCache<T>(maxDocumentCacheBytes, maxDocumentCacheEntries)
 
     /**
      * Clears the in-memory document cache.
      */
     fun clearCache() {
-        synchronized(documentCache) {
-            documentCache.clear()
-        }
+        documentCache.clear()
     }
+
+    /**
+     * Trims the in-memory document cache to [fraction] (`0f..1f`) of its configured budget.
+     */
+    fun trimCache(fraction: Float) {
+        documentCache.trimToFraction(fraction)
+    }
+
+    val cacheSizeBytes: Long
+        get() = documentCache.sizeBytes
+
+    val cacheEntryCount: Int
+        get() = documentCache.size
 
     /**
      * Invalidates a specific document ID from the in-memory cache.
      */
     fun invalidateCache(id: String) {
-        synchronized(documentCache) {
-            documentCache.remove(id)
-        }
+        documentCache.remove(id)
     }
+
+    private fun estimateDocumentBytes(serializedSize: Int): Int = (serializedSize * 2) + 128
 
     private fun escape(value: String): String {
         if (value.indexOf('%') == -1 && value.indexOf(':') == -1) return value
@@ -344,6 +352,54 @@ class KoreCollection<T>(
         return makeDocKey(idBytes)
     }
 
+    internal fun makeDocPrefix(): ByteArray = docPrefix
+
+    internal fun onMvccCommitBatch(events: List<com.pankaj.koredb.engine.mvcc.MvccTransaction.StagedDocEvent>) {
+        if (events.isEmpty()) return
+
+        // 1. Sync FTS inverted index if searchable fields are configured
+        if (searchableExtractors.isNotEmpty()) {
+            val ftsBatch = ArrayList<Pair<ByteArray, ByteArray>>()
+            for (ev in events) {
+                if (ev.isDelete) {
+                    ftsIndex.removeDocument(ev.id, ftsBatch)
+                } else if (ev.doc != null) {
+                    @Suppress("UNCHECKED_CAST")
+                    val typed = ev.doc as T
+                    val combinedText = searchableExtractors.joinToString(" ") { it(typed) }
+                    ftsIndex.indexDocument(ev.id, combinedText, ftsBatch)
+                }
+            }
+            if (ftsBatch.isNotEmpty()) {
+                db.writeBatchDirect(ftsBatch, fromMvccCommit = true)
+            }
+        }
+
+        // 2. Emit reactive Flow notifications
+        var hasDelete = false
+        for (ev in events) {
+            updates.tryEmit(ev.id)
+            if (ev.isDelete) hasDelete = true
+        }
+        if (hasDelete || events.size > 1) {
+            updates.tryEmit("*")
+        }
+
+        // 3. Record CDC delta mutations directly without blocking or re-entering MVCC commitLock
+        val cdc = cdcManager
+        if (cdc != null && cdc.enabled) {
+            val cdcEntries = events.map { ev ->
+                val op = if (ev.isDelete) {
+                    com.pankaj.koredb.cdc.MutationOp.DELETE
+                } else {
+                    com.pankaj.koredb.cdc.MutationOp.INSERT
+                }
+                Triple(ev.id, op, ev.serializedBytes)
+            }
+            cdc.recordMutationsBatchDirect(name, cdcEntries)
+        }
+    }
+
     internal val internalSerializer: KoreSerializer<T> get() = serializer
 
     /**
@@ -424,9 +480,7 @@ class KoreCollection<T>(
         }
 
         db.writeBatchRaw(batch)
-        synchronized(documentCache) {
-            documentCache[id] = document
-        }
+        documentCache.put(id, document, estimateDocumentBytes(docBytes.size))
         updates.tryEmit(id)
         cdcManager?.recordMutation(name, id, com.pankaj.koredb.cdc.MutationOp.INSERT, docBytes)
     }
@@ -493,10 +547,8 @@ class KoreCollection<T>(
             db.writeBatchRaw(batch)
         }
 
-        synchronized(documentCache) {
-            for (id in ids) {
-                documentCache.remove(id)
-            }
+        for (id in ids) {
+            documentCache.remove(id)
         }
 
         if (ids.size == 1) {
@@ -525,23 +577,17 @@ class KoreCollection<T>(
     fun getById(id: String): T? {
         val idBytes = escape(id).toByteArray(Charsets.UTF_8)
         if (isExpired(idBytes)) {
-            synchronized(documentCache) {
-                documentCache.remove(id)
-            }
+            documentCache.remove(id)
             return null
         }
 
-        synchronized(documentCache) {
-            val cached = documentCache[id]
-            if (cached != null) return cached
-        }
+        val cached = documentCache.get(id)
+        if (cached != null) return cached
 
         val resultBytes = db.getRaw(makeDocKey(idBytes)) ?: return null
         val doc = serializer.deserialize(resultBytes)
 
-        synchronized(documentCache) {
-            documentCache[id] = doc
-        }
+        documentCache.put(id, doc, estimateDocumentBytes(resultBytes.size))
 
         return doc
     }
@@ -585,18 +631,15 @@ class KoreCollection<T>(
             val escapedId = String(keyBytes, docPrefix.size, idLength, Charsets.UTF_8)
             val id = unescape(escapedId)
             
-            var doc: T? = null
-            synchronized(documentCache) {
-                doc = documentCache[id]
+            val cached = documentCache.get(id)
+            val doc: T = if (cached != null) {
+                cached
+            } else {
+                val deserialized = serializer.deserialize(valueBytes)
+                documentCache.put(id, deserialized, estimateDocumentBytes(valueBytes.size))
+                deserialized
             }
-
-            if (doc == null) {
-                doc = serializer.deserialize(valueBytes)
-                synchronized(documentCache) {
-                    documentCache[id] = doc!!
-                }
-            }
-            results.add(doc!!)
+            results.add(doc)
         }
         return results
     }
@@ -624,18 +667,15 @@ class KoreCollection<T>(
             val escapedId = String(keyBytes, docPrefix.size, idLength, Charsets.UTF_8)
             val id = unescape(escapedId)
             
-            var doc: T? = null
-            synchronized(documentCache) {
-                doc = documentCache[id]
+            val cached = documentCache.get(id)
+            val doc: T = if (cached != null) {
+                cached
+            } else {
+                val deserialized = serializer.deserialize(valueBytes)
+                documentCache.put(id, deserialized, estimateDocumentBytes(valueBytes.size))
+                deserialized
             }
-
-            if (doc == null) {
-                doc = serializer.deserialize(valueBytes)
-                synchronized(documentCache) {
-                    documentCache[id] = doc!!
-                }
-            }
-            results.add(doc!!)
+            results.add(doc)
         }
         return results
     }
@@ -707,6 +747,51 @@ class KoreCollection<T>(
             }
         }
         return results
+    }
+
+    /**
+     * Key-only secondary index lookup returning matching document IDs without deserializing documents.
+     */
+    internal fun getIdsByIndex(indexName: String, value: String): LinkedHashSet<String> {
+        ensureIndexBuilt(indexName)
+        val idxNameBytes = getIndexNameBytes(indexName)
+        val valBytes = escape(value).toByteArray(Charsets.UTF_8)
+        val prefix = buildKey(idxPrefix, idxNameBytes, valBytes)
+        val indexKeys = db.getKeysByPrefixRaw(prefix)
+        val ids = LinkedHashSet<String>(indexKeys.size)
+        for (keyBytes in indexKeys) {
+            val idLen = keyBytes.size - 1 - prefix.size
+            if (idLen <= 0) continue
+            val escapedId = String(keyBytes, prefix.size, idLen, Charsets.UTF_8)
+            ids.add(unescape(escapedId))
+        }
+        return ids
+    }
+
+    /**
+     * Key-only numeric range index lookup returning matching document IDs without deserializing documents.
+     */
+    internal fun getIdsByNumericRange(indexName: String, min: Double, max: Double): LinkedHashSet<String> {
+        ensureIndexBuilt(indexName)
+        val idxNameBytes = getIndexNameBytes(indexName)
+        val minEncoded = com.pankaj.koredb.foundation.OrderPreservingEncoder.encodeDouble(min)
+        val maxEncoded = com.pankaj.koredb.foundation.OrderPreservingEncoder.encodeDouble(max)
+        val startKey = buildKey(idxNumPrefix, idxNameBytes, minEncoded)
+        val endPrefix = buildKey(idxNumPrefix, idxNameBytes, maxEncoded)
+        val endKey = ByteArray(endPrefix.size + 1)
+        System.arraycopy(endPrefix, 0, endKey, 0, endPrefix.size)
+        endKey[endKey.size - 1] = 0xFF.toByte()
+
+        val pairs = db.getRangeWithKeysRaw(startKey, endKey)
+        val prefixLen = idxNumPrefix.size + idxNameBytes.size + 10
+        val ids = LinkedHashSet<String>(pairs.size)
+        for ((keyBytes, _) in pairs) {
+            if (keyBytes.size <= prefixLen + 1) continue
+            val idLength = keyBytes.size - prefixLen - 1
+            val escapedId = String(keyBytes, prefixLen, idLength, Charsets.UTF_8)
+            ids.add(unescape(escapedId))
+        }
+        return ids
     }
 
     /**
@@ -807,18 +892,15 @@ class KoreCollection<T>(
             val escapedId = String(idBytes, Charsets.UTF_8)
             val id = unescape(escapedId)
             
-            var doc: T? = null
-            synchronized(documentCache) {
-                doc = documentCache[id]
+            val cached = documentCache.get(id)
+            val doc: T = if (cached != null) {
+                cached
+            } else {
+                val deserialized = serializer.deserialize(valueBytes)
+                documentCache.put(id, deserialized, estimateDocumentBytes(valueBytes.size))
+                deserialized
             }
-
-            if (doc == null) {
-                doc = serializer.deserialize(valueBytes)
-                synchronized(documentCache) {
-                    documentCache[id] = doc!!
-                }
-            }
-            yield(doc!!)
+            yield(doc)
         }
     }
 
@@ -846,18 +928,15 @@ class KoreCollection<T>(
             val escapedId = String(idBytes, Charsets.UTF_8)
             val id = unescape(escapedId)
             
-            var doc: T? = null
-            synchronized(documentCache) {
-                doc = documentCache[id]
+            val cached = documentCache.get(id)
+            val doc: T = if (cached != null) {
+                cached
+            } else {
+                val deserialized = serializer.deserialize(valueBytes)
+                documentCache.put(id, deserialized, estimateDocumentBytes(valueBytes.size))
+                deserialized
             }
-
-            if (doc == null) {
-                doc = serializer.deserialize(valueBytes)
-                synchronized(documentCache) {
-                    documentCache[id] = doc!!
-                }
-            }
-            map[id] = doc!!
+            map[id] = doc
         }
         return map
     }
@@ -1016,12 +1095,15 @@ class KoreCollection<T>(
         if (documents.isEmpty()) return@coroutineScope
         val entriesPerDoc = 1 + indexExtractors.size + multiValueIndexExtractors.size * 2 + numericIndexExtractors.size
         val totalKvPairs = documents.size * entriesPerDoc
-        
+        val cachedSample = ArrayList<Triple<String, T, Int>>(minOf(documents.size, 8192))
+
         if (totalKvPairs <= SINGLE_WRITE_THRESHOLD) {
             val combined = ArrayList<Pair<ByteArray, ByteArray>>(totalKvPairs + 8)
             ensureIndexesInitializedForWrite(combined)
             for (doc in documents) {
-                serializeSingleDoc(idExtractor(doc), doc, combined)
+                val id = idExtractor(doc)
+                val size = serializeSingleDoc(id, doc, combined)
+                if (cachedSample.size < 8192) cachedSample.add(Triple(id, doc, size))
             }
             db.writeBatchRaw(combined)
         } else {
@@ -1034,18 +1116,16 @@ class KoreCollection<T>(
                     isFirstChunk = false
                 }
                 for (doc in chunk) {
-                    serializeSingleDoc(idExtractor(doc), doc, batch)
+                    val id = idExtractor(doc)
+                    val size = serializeSingleDoc(id, doc, batch)
+                    if (cachedSample.size < 8192) cachedSample.add(Triple(id, doc, size))
                 }
                 db.writeBatchRaw(batch)
             }
         }
 
-        synchronized(documentCache) {
-            var count = 0
-            for (doc in documents) {
-                documentCache[idExtractor(doc)] = doc
-                if (++count >= 8192) break
-            }
+        for ((id, doc, size) in cachedSample) {
+            documentCache.put(id, doc, estimateDocumentBytes(size))
         }
         updates.tryEmit("*")
     }
@@ -1059,12 +1139,14 @@ class KoreCollection<T>(
         if (documents.isEmpty()) return@coroutineScope
         val entriesPerDoc = 1 + indexExtractors.size + multiValueIndexExtractors.size * 2 + numericIndexExtractors.size
         val totalKvPairs = documents.size * entriesPerDoc
-        
+        val cachedSample = ArrayList<Triple<String, T, Int>>(minOf(documents.size, 8192))
+
         if (totalKvPairs <= SINGLE_WRITE_THRESHOLD) {
             val combined = ArrayList<Pair<ByteArray, ByteArray>>(totalKvPairs + 8)
             ensureIndexesInitializedForWrite(combined)
             for ((id, doc) in documents) {
-                serializeSingleDoc(id, doc, combined)
+                val size = serializeSingleDoc(id, doc, combined)
+                if (cachedSample.size < 8192) cachedSample.add(Triple(id, doc, size))
             }
             db.writeBatchRaw(combined)
         } else {
@@ -1077,19 +1159,16 @@ class KoreCollection<T>(
                     isFirstChunk = false
                 }
                 for (entry in chunk) {
-                    serializeSingleDoc(entry.key, entry.value, batch)
+                    val size = serializeSingleDoc(entry.key, entry.value, batch)
+                    if (cachedSample.size < 8192) cachedSample.add(Triple(entry.key, entry.value, size))
                 }
                 db.writeBatchRaw(batch)
             }
         }
 
         // Update Cache & Notify
-        synchronized(documentCache) {
-            var count = 0
-            for (entry in documents) {
-                documentCache[entry.key] = entry.value
-                if (++count >= 8192) break
-            }
+        for ((id, doc, size) in cachedSample) {
+            documentCache.put(id, doc, estimateDocumentBytes(size))
         }
         updates.tryEmit("*")
     }
@@ -1135,7 +1214,7 @@ class KoreCollection<T>(
         id: String,
         doc: T,
         out: ArrayList<Pair<ByteArray, ByteArray>>
-    ) {
+    ): Int {
         val escapedId = escape(id)
         val idBytes = escapedId.toByteArray(Charsets.UTF_8)
         val docBytes = serializer.serialize(doc)
@@ -1167,6 +1246,7 @@ class KoreCollection<T>(
             val idxNameBytes = getIndexNameBytes(idxName)
             out.add(buildIndexKey(idxNumPrefix, idxNameBytes, valBytes, idBytes) to PRESENCE_MARKER)
         }
+        return docBytes.size
     }
 
     /**
@@ -1194,9 +1274,10 @@ class KoreCollection<T>(
         val idxMetaKeysToDelete = db.getKeysByPrefixRaw(idxMetaPrefix)
         val ftsKeysToDelete = db.getKeysByPrefixRaw("fts:$name:".toByteArray(Charsets.UTF_8))
         val ftsLenKeysToDelete = db.getKeysByPrefixRaw("ftslen:$name:".toByteArray(Charsets.UTF_8))
+        val ftsTermsKeysToDelete = db.getKeysByPrefixRaw("ftsterms:$name:".toByteArray(Charsets.UTF_8))
         val ttlKeysToDelete = db.getKeysByPrefixRaw(ttlPrefix)
 
-        val allKeys = keysToDelete + ttlKeysToDelete + idxKeysToDelete + idxNumKeysToDelete + idxMetaKeysToDelete + ftsKeysToDelete + ftsLenKeysToDelete
+        val allKeys = keysToDelete + ttlKeysToDelete + idxKeysToDelete + idxNumKeysToDelete + idxMetaKeysToDelete + ftsKeysToDelete + ftsLenKeysToDelete + ftsTermsKeysToDelete
         if (allKeys.isEmpty()) return
 
         val batch = allKeys.map { keyBytes ->
@@ -1206,9 +1287,7 @@ class KoreCollection<T>(
         db.writeBatchRaw(batch)
         ftsIndex.clear()
         builtIndexes.clear()
-        synchronized(documentCache) {
-            documentCache.clear()
-        }
+        documentCache.clear()
         updates.tryEmit("*")
     }
 
